@@ -8,3 +8,4 @@ Cone[] orange_cones          # Start/finish line
 Cone[] unknown_cones         # Unclassified
 
 bool is_closed               # True when track loop is closed
+bool quality_ok              # True when the closed map passes the builder's quality criteria

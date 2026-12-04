@@ -34,9 +34,10 @@ NdtLocalization::NdtLocalization(const rclcpp::NodeOptions & options)
     "/initialpose", 10,
     std::bind(&NdtLocalization::onInitialPose, this, std::placeholders::_1));
 
-  mission_sub_ = create_subscription<wuta_msgs::msg::MissionState>(
-    "/system/mission_state", 10,
-    std::bind(&NdtLocalization::onMissionState, this, std::placeholders::_1));
+  mode_sub_ = create_subscription<std_msgs::msg::UInt8>(
+    "/system/localization_mode",
+    rclcpp::QoS(1).reliable().transient_local(),
+    std::bind(&NdtLocalization::onLocalizationMode, this, std::placeholders::_1));
 
   // Publishers
   pose_pub_         = create_publisher<geometry_msgs::msg::PoseStamped>("/ndt/pose", 10);
@@ -49,10 +50,10 @@ NdtLocalization::NdtLocalization(const rclcpp::NodeOptions & options)
   RCLCPP_INFO(get_logger(), "Waiting for RACE mode to activate...");
 }
 
-void NdtLocalization::onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg)
+void NdtLocalization::onLocalizationMode(const std_msgs::msg::UInt8::SharedPtr msg)
 {
   using State = wuta_msgs::msg::MissionState;
-  const bool should_be_active = (msg->localization_mode == State::LOC_NDT);
+  const bool should_be_active = (msg->data == State::LOC_NDT);
 
   if (should_be_active && !active_) {
     RCLCPP_INFO(get_logger(), "NDT mode activated. Loading map...");

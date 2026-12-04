@@ -17,9 +17,11 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from autoware_msgs.msg import Lane
 from geometry_msgs.msg import PoseStamped, TransformStamped
+from msg_interfaces.msg import Hcinspvatzcb
+from nav_msgs.msg import Odometry
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from sensor_msgs.msg import CameraInfo, PointCloud2
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, String, UInt32
 from visualization_msgs.msg import MarkerArray
 from tf2_ros import StaticTransformBroadcaster
 from wuta_msgs.msg import CameraConeDetection, CameraConeDetectionArray, Cone, ConeArray, ConeMap, MissionState
@@ -358,20 +360,25 @@ def test_closed_red_blue_map_produces_counterclockwise_global_centerline(ros, ro
 
 
 @pytest.mark.parametrize('left_color,expected_quality', [('red', 'PASS'), ('yellow', 'FAIL')])
-def test_mission_quality_requires_red_and_blue_boundaries(ros, left_color, expected_quality):
-    ros.start('mission_manager', 'mission_manager_node', {'min_red_cones': 1, 'min_blue_cones': 1, 'check_imu': False}, {
+def test_mission_consumes_cone_map_quality(ros, left_color, expected_quality):
+    ros.start('mission_manager', 'mission_manager_node', {'check_imu': False}, {
         '/mapping/cone_map': 'map', '/system/mission_state': 'mission',
         '/system/start_command': 'start', '/rslidar_points': 'cloud',
-        '/system/mission_mode_cmd': 'mode',
+        '/chcnav/devpvt': 'ins', '/system/mission_mode_cmd': 'mode',
         '/system/localization_ready': 'localization_ready'})
     maps = ros.publisher(ConeMap, 'map')
     start, loc_ready = [ros.publisher(Bool, name) for name in ('start', 'localization_ready')]
     cloud = ros.publisher(PointCloud2, 'cloud')
+    ins = ros.publisher(Hcinspvatzcb, 'ins')
     mode = ros.publisher(String, 'mode')
     states = ros.received(MissionState, 'mission')
-    ros.wait(lambda: all(p.get_subscription_count() for p in (maps, start, cloud, loc_ready, mode)))
+    ros.wait(lambda: all(
+        p.get_subscription_count() for p in (maps, start, cloud, ins, loc_ready, mode)))
 
     def begin():
+        measurement = Hcinspvatzcb()
+        measurement.stat = [2, 4]
+        ins.publish(measurement)
         cloud.publish(PointCloud2())
         loc_ready.publish(Bool(data=True))
         mode.publish(String(data='trackdrive'))
@@ -380,6 +387,7 @@ def test_mission_quality_requires_red_and_blue_boundaries(ros, left_color, expec
     ros.wait(lambda: states and states[-1].state == MissionState.EXPLORE, begin)
     m = ConeMap()
     m.header.frame_id, m.header.stamp, m.is_closed = 'map', ros.stamp(), True
+    m.quality_ok = expected_quality == 'PASS'
     getattr(m, left_color + '_cones').append(cone(3, 2, Cone.COLOR_RED if left_color == 'red' else Cone.COLOR_YELLOW))
     m.blue_cones.append(cone(3, -2, Cone.COLOR_BLUE))
     ros.wait(lambda: states and states[-1].state == MissionState.MAPPING_DONE, lambda: maps.publish(m))
@@ -433,48 +441,41 @@ def test_mission_lidar_heartbeat_ready_and_timeout(ros, check_lidar):
 
 
 @pytest.mark.parametrize('rotation_deg', [0, -173, 90, 180, -90])
-def test_trackdrive_lap_line_uses_start_heading(ros, rotation_deg):
-    from msg_interfaces.msg import Hcinspvatzcb
-    from std_msgs.msg import UInt32
-    ros.start('mission_manager', 'mission_manager_node', {
-        'check_lidar': False, 'check_imu': False, 'check_camera': False,
-        'sensor_timeout_sec': 10.0, 'lap_arm_distance': 2.0,
-        'lap_min_distance': 5.0, 'lap_min_duration_sec': 0.0,
-        'lap_line_half_width': 1.0, 'trackdrive_finish_laps': 3,
+def test_localization_manager_trackdrive_lap_count(ros, rotation_deg):
+    ros.start('localization_manager', 'localization_manager_node', {
+        'lap_arm_distance': 2.0, 'lap_min_distance': 5.0,
+        'lap_min_duration_sec': 0.0, 'lap_line_half_width': 1.0,
+        'localization_timeout_sec': 10.0,
     }, {
         '/system/mission_state': 'mission', '/system/lap_count': 'lap',
-        '/system/mission_mode_cmd': 'mode', '/system/start_command': 'go',
-        '/system/localization_ready': 'ready', '/localization/pose': 'pose',
-        '/rslidar_points': 'cloud', '/chcnav/devpvt': 'ins',
-        '/system/emergency': 'emergency',
+        '/odometry/filtered': 'odom', '/localization/pose': 'pose',
+        '/system/localization_ready': 'ready',
+        '/system/localization_confidence': 'confidence',
+        '/system/localization_mode': 'mode',
+        '/ndt/map_ready': 'map_ready',
     })
-    mode_pub = ros.publisher(String, 'mode')
-    go = ros.publisher(Bool, 'go')
-    ready = ros.publisher(Bool, 'ready')
-    poses = ros.publisher(PoseStamped, 'pose')
-    cloud = ros.publisher(PointCloud2, 'cloud')
-    ins = ros.publisher(Hcinspvatzcb, 'ins')
-    states, laps = ros.received(MissionState, 'mission'), ros.received(UInt32, 'lap')
-    ros.wait(lambda: all(p.get_subscription_count() for p in (mode_pub, go, ready, poses, cloud, ins)))
+    missions = ros.publisher(MissionState, 'mission')
+    odoms = ros.publisher(Odometry, 'odom')
+    laps = ros.received(UInt32, 'lap')
+    ros.wait(lambda: all(p.get_subscription_count() for p in (missions, odoms)))
 
-    def begin():
-        measurement = Hcinspvatzcb()
-        measurement.stat = [2, 4]
-        ins.publish(measurement)
-        cloud.publish(PointCloud2())
-        ready.publish(Bool(data=True))
-        mode_pub.publish(String(data='trackdrive'))
-        go.publish(Bool(data=True))
+    explore = MissionState()
+    explore.mission_mode, explore.state = MissionState.MISSION_TRACKDRIVE, MissionState.EXPLORE
+    for _ in range(5):
+        missions.publish(explore)
+        ros.spin(.05)
+    assert not laps or laps[-1].data == 0
 
-    ros.wait(lambda: states and states[-1].state == MissionState.EXPLORE, begin)
     yaw = math.radians(rotation_deg)
     def move(x, y, heading=0.0):
-        p = pose(ros)
-        p.pose.position.x = 3 + math.cos(yaw)*x - math.sin(yaw)*y
-        p.pose.position.y = -4 + math.sin(yaw)*x + math.cos(yaw)*y
-        p.pose.orientation.z = math.sin((yaw+heading)/2)
-        p.pose.orientation.w = math.cos((yaw+heading)/2)
-        poses.publish(p)
+        odom = Odometry()
+        odom.header = pose(ros).header
+        odom.pose.pose.position.x = 3 + math.cos(yaw)*x - math.sin(yaw)*y
+        odom.pose.pose.position.y = -4 + math.sin(yaw)*x + math.cos(yaw)*y
+        odom.pose.pose.orientation.z = math.sin((yaw+heading)/2)
+        odom.pose.pose.orientation.w = math.cos((yaw+heading)/2)
+        missions.publish(explore)
+        odoms.publish(odom)
         ros.spin(.08)
 
     move(0, 0)
@@ -488,3 +489,73 @@ def test_trackdrive_lap_line_uses_start_heading(ros, rotation_deg):
     move(.5, 0, math.pi)
     ros.spin(.15)
     assert laps[-1].data == 1
+
+
+def test_mission_finishes_on_formal_lap_count(ros):
+    ros.start('mission_manager', 'mission_manager_node', {
+        'check_imu': False, 'trackdrive_finish_laps': 1,
+    }, {
+        '/system/mission_state': 'mission', '/system/lap_count': 'lap',
+        '/system/mission_mode_cmd': 'mode', '/system/start_command': 'start',
+        '/rslidar_points': 'cloud', '/chcnav/devpvt': 'ins',
+        '/system/localization_ready': 'localization_ready',
+    })
+    start, ready = [ros.publisher(Bool, name) for name in ('start', 'localization_ready')]
+    cloud = ros.publisher(PointCloud2, 'cloud')
+    ins = ros.publisher(Hcinspvatzcb, 'ins')
+    mode = ros.publisher(String, 'mode')
+    laps = ros.publisher(UInt32, 'lap', latched=True)
+    states = ros.received(MissionState, 'mission')
+    ros.wait(lambda: all(
+        p.get_subscription_count() for p in (start, ready, cloud, ins, mode, laps)))
+
+    def begin():
+        measurement = Hcinspvatzcb()
+        measurement.stat = [2, 4]
+        ins.publish(measurement)
+        cloud.publish(PointCloud2())
+        ready.publish(Bool(data=True))
+        mode.publish(String(data='trackdrive'))
+        start.publish(Bool(data=True))
+
+    ros.wait(lambda: states and states[-1].state == MissionState.EXPLORE, begin)
+    ros.wait(
+        lambda: states and states[-1].state == MissionState.FINISH,
+        lambda: laps.publish(UInt32(data=1)))
+
+
+@pytest.mark.parametrize('left_color,expected_quality', [('red', True), ('yellow', False)])
+def test_cone_map_builder_reports_quality(ros, left_color, expected_quality):
+    ros.fusion_tf()
+    ros.start('cone_map_builder', 'cone_map_builder_node', {
+        'min_hit_count': 1, 'min_cones_for_closure': 1, 'start_skip_distance': 0.0,
+        'mapping_laps': 1, 'min_red_cones': 1, 'min_blue_cones': 1,
+        'min_map_average_confidence': 0.0, 'min_map_color_balance': 0.0,
+        'assign_colors': True,
+    }, {
+        '/perception/lidar/cones': 'cones', '/localization/pose': 'pose',
+        '/system/lap_count': 'lap', '/mapping/cone_map': 'map',
+    })
+    cones = ros.publisher(ConeArray, 'cones')
+    poses = ros.publisher(PoseStamped, 'pose')
+    laps = ros.publisher(UInt32, 'lap', latched=True)
+    maps = ros.received(ConeMap, 'map')
+    ros.wait(lambda: all(p.get_subscription_count() for p in (cones, poses, laps)))
+
+    def send():
+        poses.publish(pose(ros))
+        array = ConeArray()
+        array.header.frame_id, array.header.stamp = ros.lidar_frame, ros.stamp()
+        array.cones.append(cone(
+            5., 1., Cone.COLOR_RED if left_color == 'red' else Cone.COLOR_YELLOW))
+        array.cones.append(cone(5., -1., Cone.COLOR_BLUE))
+        cones.publish(array)
+
+    ros.wait(
+        lambda: maps and (maps[-1].red_cones or maps[-1].blue_cones or maps[-1].yellow_cones),
+        send)
+    ros.wait(
+        lambda: any(m.is_closed for m in maps),
+        lambda: laps.publish(UInt32(data=1)))
+    closed = [m for m in maps if m.is_closed][-1]
+    assert closed.quality_ok is expected_quality

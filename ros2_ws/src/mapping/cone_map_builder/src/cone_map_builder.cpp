@@ -22,6 +22,12 @@ ConeMapBuilder::ConeMapBuilder(const rclcpp::NodeOptions & options)
   loop_closure_distance_  = declare_parameter("loop_closure_distance",  loop_closure_distance_);
   min_cones_for_closure_  = declare_parameter("min_cones_for_closure",  min_cones_for_closure_);
   mapping_laps_           = declare_parameter("mapping_laps",           mapping_laps_);
+  min_red_cones_          = declare_parameter("min_red_cones",          min_red_cones_);
+  min_blue_cones_         = declare_parameter("min_blue_cones",         min_blue_cones_);
+  min_map_average_confidence_ = declare_parameter(
+    "min_map_average_confidence", min_map_average_confidence_);
+  min_map_color_balance_  = declare_parameter(
+    "min_map_color_balance", min_map_color_balance_);
   assign_colors_          = declare_parameter("assign_colors",          assign_colors_);
   allow_semantic_color_correction_ = declare_parameter(
     "allow_semantic_color_correction", allow_semantic_color_correction_);
@@ -680,7 +686,57 @@ void ConeMapBuilder::publishMap()
     }
   }
 
+  map_msg.quality_ok = coneMapQualityPasses(map_msg);
+  if (loop_closed_ && (!quality_reported_ || map_msg.quality_ok != last_quality_ok_)) {
+    if (map_msg.quality_ok) {
+      RCLCPP_INFO(
+        get_logger(),
+        "Cone map closed. red=%zu blue=%zu quality=PASS",
+        map_msg.red_cones.size(), map_msg.blue_cones.size());
+    } else {
+      RCLCPP_ERROR(
+        get_logger(),
+        "Cone map closed. red=%zu blue=%zu quality=FAIL",
+        map_msg.red_cones.size(), map_msg.blue_cones.size());
+    }
+    quality_reported_ = true;
+    last_quality_ok_ = map_msg.quality_ok;
+  }
   map_pub_->publish(map_msg);
+}
+
+bool ConeMapBuilder::coneMapQualityPasses(
+  const wuta_msgs::msg::ConeMap & map) const
+{
+  if (!map.is_closed ||
+      map.red_cones.size() < static_cast<std::size_t>(std::max(0, min_red_cones_)) ||
+      map.blue_cones.size() < static_cast<std::size_t>(std::max(0, min_blue_cones_)))
+  {
+    return false;
+  }
+
+  const double larger_side = static_cast<double>(
+    std::max(map.red_cones.size(), map.blue_cones.size()));
+  const double smaller_side = static_cast<double>(
+    std::min(map.red_cones.size(), map.blue_cones.size()));
+  const double color_balance = larger_side <= 0.0 ? 0.0 : smaller_side / larger_side;
+
+  double confidence_sum = 0.0;
+  std::size_t confidence_count = 0;
+  const auto accumulate = [&confidence_sum, &confidence_count](const auto & cones) {
+      for (const auto & cone : cones) {
+        confidence_sum += std::clamp(static_cast<double>(cone.confidence), 0.0, 1.0);
+        ++confidence_count;
+      }
+    };
+  accumulate(map.red_cones);
+  accumulate(map.blue_cones);
+  const double average_confidence = confidence_count == 0
+    ? 0.0
+    : confidence_sum / static_cast<double>(confidence_count);
+
+  return color_balance >= std::clamp(min_map_color_balance_, 0.0, 1.0) &&
+    average_confidence >= std::clamp(min_map_average_confidence_, 0.0, 1.0);
 }
 
 void ConeMapBuilder::publishVisualization()

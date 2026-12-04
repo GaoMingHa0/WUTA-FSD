@@ -6,9 +6,12 @@
 
 - 监控所有子系统就绪状态
 - 驱动任务状态机：IDLE → READY → EXPLORE → MAPPING_DONE → RACE → FINISH
-- 触发定位模式切换（KISS-ICP ↔ NDT）
-- 根据定位位姿穿越起终线统计 Trackdrive 正式圈次
+- 消费地图质量、聚合定位 ready 与正式圈次结论
+- 达到 `trackdrive_finish_laps` 后结束 Trackdrive
 - 传感器自检失败时切 EMERGENCY 并发布急停
+
+定位模式、定位结论和正式计圈由 localization_manager 生产；地图质量由
+cone_map_builder 写入 `ConeMap.quality_ok`。本节点不再复制这些算法。
 
 ## 状态机
 
@@ -41,18 +44,15 @@ IDLE ──(传感器就绪)──→ READY ──(/system/start_command 且已�
 | 方向 | Topic | 类型 | 说明 |
 |------|-------|------|------|
 | 发布 | `/system/mission_state` | `MissionState` | **唯一发布者**；10Hz 周期广播 |
-| 发布 | `/system/lap_count` | `std_msgs/UInt32` | Trackdrive 正式圈次；Transient Local |
-| 订阅 | `/mapping/cone_map` | `ConeMap` | 监听 `is_closed` |
+| 订阅 | `/system/lap_count` | `std_msgs/UInt32` | Trackdrive 正式圈次；Transient Local，达到阈值即 FINISH |
+| 订阅 | `/mapping/cone_map` | `ConeMap` | 监听 `is_closed` 与 `quality_ok` |
 | 订阅 | `/planning/global_centerline_ready` | `std_msgs/Bool` | 冻结全局中心线已通过验收 |
-| 订阅 | `/system/localization_confidence` | `std_msgs/Float32` | 定位质量门槛 |
-| 订阅 | `/localization/pose` | `geometry_msgs/PoseStamped` | 定位新鲜度和正式过线计圈 |
 | 订阅 | `/rslidar_points`（可配置） | `sensor_msgs/PointCloud2` | 真实点云心跳，收到且未超时才判定 LiDAR ready |
 | 订阅 | `/system/localization_ready` | `std_msgs/Bool` | 定位就绪 |
 | 订阅 | `/system/mission_mode_cmd` | `std_msgs/String` | 设置任务模式（trackdrive/skidpad/acceleration/inspection/ebs_test）；**仅设模式、不启动** |
 | 订阅 | `/system/start_command` | `std_msgs/Bool` | RES 发车放行（来自 0x1E4 Byte1=0x13，经 0x211 自检 7→8 满 5 秒保险）；与已选模式共同满足才启动 |
 | 订阅 | `/system/emergency` | `std_msgs/Bool` | RES 急停（来自 0x1E4 Byte1=0x10）或设备自检失败；**Transient Local 锁存**，收到即切 EMERGENCY |
 | 订阅 | `/system/mission_complete` | `std_msgs/Bool` | 控制器完成停车后进入 FINISH（含车检演示完成 → FINISH） |
-| 订阅 | `/ndt/map_ready` | `std_msgs/Bool` | 仅在 `use_ndt_race_localization=true` 时作为 RACE 门槛 |
 | 发布 | `/system/devices_inspection` | `DevicesInspection` | 开机传感器自检结果（失败时发布，通知 can_interface） |
 
 ## 线程模型
@@ -61,12 +61,13 @@ IDLE ──(传感器就绪)──→ READY ──(/system/start_command 且已�
 
 ## Trackdrive 门槛与圈次
 
-`MAPPING_DONE → RACE` 需要地图闭合、红蓝锥数量/置信度/颜色平衡合格、定位 ready 且新鲜、
-定位置信度合格、冻结全局中心线 ready，以及第一圈已经完成。默认保留 KISS-ICP + EKF；
-仅在 NDT 地图保存和初始化链路已集成时启用 `use_ndt_race_localization`。
+`MAPPING_DONE → RACE` 需要地图闭合、`ConeMap.quality_ok`、聚合定位 ready、冻结全局
+中心线 ready，以及第一圈已经完成。定位 ready 已包含新鲜度、置信度和可选 NDT 地图门槛，
+任务机不再单独订阅 pose/confidence/ndt。默认保留 EKF；NDT 由 localization_manager 的
+`prefer_ndt_in_race` 控制。
 
-起终线由首次有效定位位姿及其航向建立。车辆需先离线、达到最短距离和最短用时，再以允许的
-航向穿越有限线段才计一圈，避免定位抖动重复计数。仿真真值圈次只用于对照，不控制状态机。
+起终线计圈已迁入 localization_manager；任务机只消费 `/system/lap_count` 并在达到
+`trackdrive_finish_laps`（默认3）时进入 FINISH。仿真真值圈次只用于对照，不控制状态机。
 
 雷达 ready 由真实点云接收心跳计算，不再订阅 `/system/lidar_ready`。默认话题为
 `/rslidar_points`，惯导为 `/chcnav/odometry`，相机为
@@ -88,4 +89,4 @@ RACE 判断和诊断复用 `raceGates()`，保留原有门槛、GO消费和急�
 
 正常全车仍按原传感器/GNSS/定位门控推进，普通acceleration发车要求新鲜GNSS状态4。`brake_bench_mode=true`只允许真实acceleration选档及之后的RES GO放行，豁免传感器持续检查及GNSS/雷达/定位发车门槛；原始诊断不伪造在线，DevicesInspection.ok表示台架豁免后的检查结论。MissionState.brake_bench_mode由本节点唯一发布，description增加brake_bench/sensor_checks_exempt诊断；controller负责定时制动，任务机消费原完成事件进入FINISH，不生成Command。当前GO前不再要求0x603前置发送成功。
 
-`manual_record_mode=true`与台架互斥，自动任务保持未激活，忽略模式/GO/完成输入但保留真实自检及急停；供现有定位和轨迹记录链使用。description的manual_record与wait=manual_record向只读显示解释用途，不代表驾驶许可。正式圈数仍由本节点拥有，无活动赛项时不计圈。完整部署见宿主`docs/DEPLOYMENT.md`。
+`manual_record_mode=true`与台架互斥，自动任务保持未激活，忽略模式/GO/完成输入但保留真实自检及急停；供现有定位和轨迹记录链使用。description的manual_record与wait=manual_record向只读显示解释用途，不代表驾驶许可。正式圈数由 localization_manager 发布，本节点只消费完成阈值；无活动赛项时不计圈。完整部署见宿主`docs/DEPLOYMENT.md`。

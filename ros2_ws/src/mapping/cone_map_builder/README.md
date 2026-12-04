@@ -40,7 +40,7 @@
         │
         ▼ 冻结前再次收敛合并
         │
-        ▼ is_closed = true → 保存 YAML → 通知 MissionManager
+        ▼ is_closed = true → 计算 quality_ok → 保存 YAML → 通知 MissionManager
 ```
 
 `merge_distance` 只负责把当前检测关联到已有轨迹；更大的
@@ -55,7 +55,7 @@
 | 订阅 | `/perception/lidar/cones` | `ConeArray` | 传感器坐标系锥桶 |
 | 订阅 | `/localization/pose` | `PoseStamped` | 当前位姿（map frame） |
 | 订阅 | `/system/lap_count` | `UInt32` | 正式定位圈次；达到 `mapping_laps` 后冻结地图 |
-| 发布 | `/mapping/cone_map` | `ConeMap` | 全局锥桶地图，5Hz |
+| 发布 | `/mapping/cone_map` | `ConeMap` | 全局锥桶地图，5Hz；闭合后含 `quality_ok` 质量结论 |
 | 发布 | `/mapping/cone_map_viz` | `MarkerArray` | 可视化 |
 
 ## 关键参数
@@ -74,6 +74,10 @@
 | `closure_low_support_min_tracks` | 3 | 启用弱簇清理所需的最少确认轨迹数 |
 | `loop_closure_distance` | 3.0m | 判定回到起点的距离阈值 |
 | `mapping_laps` | 1 | 正式圈次达到该值时冻结地图；几何闭环仍作为兜底 |
+| `min_red_cones` | 12 | 闭合地图质量所需最少红锥 |
+| `min_blue_cones` | 12 | 闭合地图质量所需最少蓝锥 |
+| `min_map_average_confidence` | 0.40 | 红蓝锥平均置信度下限 |
+| `min_map_color_balance` | 0.35 | 红蓝数量较少侧/较多侧比例下限 |
 | `assign_colors` | true | true 时按 LiDAR/body 坐标系左右分色；false 时保留上游 detection/fusion 给出的颜色 |
 | `map_save_path` | `/tmp/wuta_cone_map.yaml` | 地图保存路径 |
 

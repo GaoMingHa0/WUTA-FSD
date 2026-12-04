@@ -17,28 +17,8 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
   brake_bench_mode_ = declare_parameter("brake_bench_mode", false);
   manual_record_mode_ = declare_parameter("manual_record_mode", false);
   if (manual_record_mode_ && brake_bench_mode_) throw std::invalid_argument("manual record conflicts with brake bench");
-  min_red_cones_ = declare_parameter("min_red_cones", min_red_cones_);
-  min_blue_cones_ = declare_parameter("min_blue_cones", min_blue_cones_);
-  min_map_average_confidence_ = declare_parameter(
-    "min_map_average_confidence", min_map_average_confidence_);
-  min_map_color_balance_ = declare_parameter(
-    "min_map_color_balance", min_map_color_balance_);
-  min_localization_confidence_ = declare_parameter(
-    "min_localization_confidence", min_localization_confidence_);
-  localization_timeout_sec_ = declare_parameter(
-    "localization_timeout_sec", localization_timeout_sec_);
   trackdrive_finish_laps_ = declare_parameter(
     "trackdrive_finish_laps", trackdrive_finish_laps_);
-  lap_min_duration_sec_ = declare_parameter(
-    "lap_min_duration_sec", lap_min_duration_sec_);
-  lap_min_distance_ = declare_parameter("lap_min_distance", lap_min_distance_);
-  lap_arm_distance_ = declare_parameter("lap_arm_distance", lap_arm_distance_);
-  lap_line_half_width_ = declare_parameter(
-    "lap_line_half_width", lap_line_half_width_);
-  lap_heading_tolerance_deg_ = declare_parameter(
-    "lap_heading_tolerance_deg", lap_heading_tolerance_deg_);
-  use_ndt_race_localization_ = declare_parameter(
-    "use_ndt_race_localization", use_ndt_race_localization_);
 
   // 开机传感器自检（心跳监控）
   check_lidar_ = declare_parameter("check_lidar", check_lidar_);
@@ -55,8 +35,6 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
   // Publishers
   state_pub_ = create_publisher<State>("/system/mission_state", 10);
   const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
-  lap_count_pub_ = create_publisher<std_msgs::msg::UInt32>(
-    "/system/lap_count", latched_qos);
   devices_inspection_pub_ = create_publisher<wuta_msgs::msg::DevicesInspection>(
     "/system/devices_inspection", 10);
   emergency_pub_ = create_publisher<std_msgs::msg::Bool>(
@@ -87,23 +65,14 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
     "/system/mission_complete", 10,
     std::bind(&MissionManager::onMissionComplete, this, std::placeholders::_1));
 
-  map_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
-    "/ndt/map_ready", 10,
-    std::bind(&MissionManager::onMapReady, this, std::placeholders::_1));
+  lap_count_sub_ = create_subscription<std_msgs::msg::UInt32>(
+    "/system/lap_count", latched_qos,
+    std::bind(&MissionManager::onLapCount, this, std::placeholders::_1));
 
   global_centerline_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
     "/planning/global_centerline_ready", latched_qos,
     std::bind(
       &MissionManager::onGlobalCenterlineReady, this, std::placeholders::_1));
-
-  pose_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
-    "/localization/pose", 10,
-    std::bind(&MissionManager::onPose, this, std::placeholders::_1));
-
-  localization_confidence_sub_ = create_subscription<std_msgs::msg::Float32>(
-    "/system/localization_confidence", 10,
-    std::bind(
-      &MissionManager::onLocalizationConfidence, this, std::placeholders::_1));
 
   localization_status_sub_ = create_subscription<std_msgs::msg::Bool>(
     "/system/localization_ready", 10,
@@ -154,7 +123,6 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
 
   RCLCPP_INFO(get_logger(), "Mission Manager initialized. mode=%u state=IDLE",
     static_cast<unsigned>(mission_mode_));
-  publishLapCount();
 }
 
 bool MissionManager::lidarReady() const
@@ -186,15 +154,11 @@ void MissionManager::refreshLidarReady()
 MissionManager::RaceGates MissionManager::raceGates() const
 {
   RaceGates gates{};
-  gates.pose_fresh = last_pose_received_at_.nanoseconds() != 0 &&
-    (now() - last_pose_received_at_).seconds() <= std::max(0.05, localization_timeout_sec_);
-  gates.confidence_ok = localization_confidence_ >=
-    std::clamp(min_localization_confidence_, 0.0, 1.0);
-  gates.localization_ok = localization_ready_ && gates.pose_fresh && gates.confidence_ok &&
-    (!use_ndt_race_localization_ || ndt_map_ready_);
   gates.first_lap_complete = lap_count_ >= 1;
+  // /system/localization_ready already aggregates freshness, confidence and
+  // the NDT map gate; mission only consumes that conclusion.
   gates.passed = map_closed_ && map_quality_ok_ && global_centerline_ready_ &&
-    gates.localization_ok && gates.first_lap_complete && gnssReady();
+    localization_ready_ && gates.first_lap_complete && gnssReady();
   return gates;
 }
 
@@ -225,9 +189,6 @@ std::string MissionManager::waitingReasons() const
     require(map_quality_ok_, "map_quality");
     require(global_centerline_ready_, "centerline");
     require(localization_ready_, "localization");
-    require(gates.pose_fresh, "pose");
-    require(gates.confidence_ok, "confidence");
-    require(!use_ndt_race_localization_ || ndt_map_ready_, "ndt");
     require(gates.first_lap_complete, "lap");
   } else if (current_state_ == State::EMERGENCY) {
     reasons.emplace_back("emergency");
@@ -325,25 +286,8 @@ void MissionManager::transitionTo(uint8_t new_state)
 
   current_state_ = new_state;
 
-  if (new_state == State::RACE && use_ndt_race_localization_) {
-    localization_mode_ = State::LOC_NDT;
-    RCLCPP_INFO(get_logger(), "Localization: NDT map matching");
-  } else if (new_state == State::RACE || new_state == State::EXPLORE) {
-    localization_mode_ = State::LOC_KISS_ICP;
-    RCLCPP_INFO(
-      get_logger(), "Localization: KISS-ICP + EKF%s",
-      new_state == State::RACE ? " retained for RACE" : "");
-  }
-
-  if (new_state == State::EXPLORE && mission_mode_ == State::MISSION_TRACKDRIVE) {
-    lap_reference_ready_ = false;
-    previous_lap_pose_ready_ = false;
-    lap_line_armed_ = false;
-    lap_count_ = 0;
-    lap_traveled_distance_ = 0.0;
-    publishLapCount();
-  }
-
+  // Localization mode and the formal lap counter are owned by
+  // localization_manager; mission only broadcasts the task phase.
   publishState();
 }
 
@@ -355,7 +299,6 @@ void MissionManager::publishState()
   msg.mission_mode    = mission_mode_;
   msg.localization_mode = localization_mode_;
   msg.brake_bench_mode = brake_bench_mode_;
-  const auto gates = raceGates();
   msg.description = "lap=" + std::to_string(lap_count_) +
     " mode_selected=" + std::to_string(mode_selected_) +
     " go_count=" + std::to_string(go_received_count_) +
@@ -367,10 +310,6 @@ void MissionManager::publishState()
     " map_closed=" + std::to_string(map_closed_) +
     " map_quality=" + std::to_string(map_quality_ok_) +
     " centerline_ready=" + std::to_string(global_centerline_ready_) +
-    " pose_fresh=" + std::to_string(gates.pose_fresh) +
-    " confidence_ok=" + std::to_string(gates.confidence_ok) +
-    " ndt_required=" + std::to_string(use_ndt_race_localization_) +
-    " ndt_ready=" + std::to_string(ndt_map_ready_) +
     " manual_record=" + std::to_string(manual_record_mode_) +
     " brake_bench=" + std::to_string(brake_bench_mode_) +
     " sensor_checks_exempt=" + std::to_string(brake_bench_mode_) +
@@ -383,7 +322,8 @@ void MissionManager::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr msg)
   if (mission_mode_ != State::MISSION_TRACKDRIVE || !msg->is_closed) return;
 
   map_closed_ = true;
-  map_quality_ok_ = coneMapQualityPasses(*msg);
+  // Quality is calculated by cone_map_builder; mission only consumes it.
+  map_quality_ok_ = msg->quality_ok;
   if (current_state_ == State::EXPLORE) {
     RCLCPP_INFO(
       get_logger(),
@@ -395,12 +335,6 @@ void MissionManager::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr msg)
   advanceRaceWhenReady();
 }
 
-void MissionManager::onMapReady(const std_msgs::msg::Bool::SharedPtr msg)
-{
-  ndt_map_ready_ = msg->data;
-  advanceRaceWhenReady();
-}
-
 void MissionManager::onGlobalCenterlineReady(
   const std_msgs::msg::Bool::SharedPtr msg)
 {
@@ -408,187 +342,24 @@ void MissionManager::onGlobalCenterlineReady(
   advanceRaceWhenReady();
 }
 
-void MissionManager::onLocalizationConfidence(
-  const std_msgs::msg::Float32::SharedPtr msg)
+void MissionManager::onLapCount(const std_msgs::msg::UInt32::SharedPtr msg)
 {
-  localization_confidence_ = std::clamp(
-    static_cast<double>(msg->data), 0.0, 1.0);
+  lap_count_ = msg->data;
   advanceRaceWhenReady();
-}
 
-bool MissionManager::coneMapQualityPasses(
-  const wuta_msgs::msg::ConeMap & map) const
-{
-  if (!map.is_closed ||
-      map.red_cones.size() < static_cast<std::size_t>(std::max(0, min_red_cones_)) ||
-      map.blue_cones.size() < static_cast<std::size_t>(std::max(0, min_blue_cones_)))
+  if (mission_mode_ != State::MISSION_TRACKDRIVE) return;
+  if (current_state_ != State::EXPLORE &&
+      current_state_ != State::MAPPING_DONE &&
+      current_state_ != State::RACE)
   {
-    return false;
-  }
-
-  const double larger_side = static_cast<double>(
-    std::max(map.red_cones.size(), map.blue_cones.size()));
-  const double smaller_side = static_cast<double>(
-    std::min(map.red_cones.size(), map.blue_cones.size()));
-  const double color_balance = larger_side <= 0.0 ? 0.0 : smaller_side / larger_side;
-
-  double confidence_sum = 0.0;
-  std::size_t confidence_count = 0;
-  const auto accumulate = [&confidence_sum, &confidence_count](const auto & cones) {
-      for (const auto & cone : cones) {
-        confidence_sum += std::clamp(static_cast<double>(cone.confidence), 0.0, 1.0);
-        ++confidence_count;
-      }
-    };
-  accumulate(map.red_cones);
-  accumulate(map.blue_cones);
-  const double average_confidence = confidence_count == 0
-    ? 0.0
-    : confidence_sum / static_cast<double>(confidence_count);
-
-  const bool passed =
-    color_balance >= std::clamp(min_map_color_balance_, 0.0, 1.0) &&
-    average_confidence >= std::clamp(min_map_average_confidence_, 0.0, 1.0);
-  if (!passed) {
-    RCLCPP_ERROR(
-      get_logger(),
-      "Cone map quality failed: balance=%.3f (min=%.3f), confidence=%.3f (min=%.3f)",
-      color_balance, min_map_color_balance_,
-      average_confidence, min_map_average_confidence_);
-  }
-  return passed;
-}
-
-void MissionManager::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
-{
-  last_pose_received_at_ = now();
-  updateLapCounter(*msg);
-  advanceRaceWhenReady();
-}
-
-void MissionManager::updateLapCounter(
-  const geometry_msgs::msg::PoseStamped & pose)
-{
-  const bool active_trackdrive =
-    mission_mode_ == State::MISSION_TRACKDRIVE &&
-    (current_state_ == State::EXPLORE ||
-     current_state_ == State::MAPPING_DONE ||
-     current_state_ == State::RACE);
-  if (!active_trackdrive) {
-    previous_lap_pose_ready_ = false;
     return;
   }
-
-  if (!lap_reference_ready_) {
-    lap_reference_pose_ = pose;
-    previous_lap_pose_ = pose;
-    lap_reference_ready_ = true;
-    previous_lap_pose_ready_ = true;
-    lap_line_armed_ = false;
-    lap_traveled_distance_ = 0.0;
-    lap_started_at_ = now();
+  if (lap_count_ >= static_cast<uint32_t>(std::max(1, trackdrive_finish_laps_)))
+  {
     RCLCPP_INFO(
-      get_logger(), "Trackdrive lap line initialized at (%.3f, %.3f).",
-      pose.pose.position.x, pose.pose.position.y);
-    return;
+      get_logger(), "Trackdrive finish: %u laps reached.", lap_count_);
+    transitionTo(State::FINISH);
   }
-
-  if (!previous_lap_pose_ready_) {
-    previous_lap_pose_ = pose;
-    previous_lap_pose_ready_ = true;
-    return;
-  }
-
-  const double step = std::hypot(
-    pose.pose.position.x - previous_lap_pose_.pose.position.x,
-    pose.pose.position.y - previous_lap_pose_.pose.position.y);
-  if (step <= 5.0) {
-    lap_traveled_distance_ += step;
-  }
-
-  const auto & q = lap_reference_pose_.pose.orientation;
-  const double reference_yaw = std::atan2(
-    2.0 * (q.w * q.z + q.x * q.y),
-    1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-  const double heading_x = std::cos(reference_yaw);
-  const double heading_y = std::sin(reference_yaw);
-  const auto signed_offsets = [this, heading_x, heading_y](
-      const geometry_msgs::msg::PoseStamped & sample) {
-      const double dx =
-        sample.pose.position.x - lap_reference_pose_.pose.position.x;
-      const double dy =
-        sample.pose.position.y - lap_reference_pose_.pose.position.y;
-      return std::pair<double, double>{
-        dx * heading_x + dy * heading_y,
-        -dx * heading_y + dy * heading_x};
-    };
-
-  const auto current_offsets = signed_offsets(pose);
-  if (!lap_line_armed_) {
-    const double distance_from_reference = std::hypot(
-      pose.pose.position.x - lap_reference_pose_.pose.position.x,
-      pose.pose.position.y - lap_reference_pose_.pose.position.y);
-    if (distance_from_reference >= std::max(0.0, lap_arm_distance_)) {
-      lap_line_armed_ = true;
-      RCLCPP_INFO(get_logger(), "Trackdrive lap line armed.");
-    }
-  }
-
-  if (lap_line_armed_) {
-    const auto previous_offsets = signed_offsets(previous_lap_pose_);
-    const bool crosses_line =
-      previous_offsets.first < 0.0 && current_offsets.first >= 0.0;
-    if (crosses_line) {
-      const double denominator = current_offsets.first - previous_offsets.first;
-      const double ratio = std::abs(denominator) < 1e-9
-        ? 0.0
-        : -previous_offsets.first / denominator;
-      const double crossing_lateral = previous_offsets.second + ratio *
-        (current_offsets.second - previous_offsets.second);
-      const double elapsed = (now() - lap_started_at_).seconds();
-      const auto & current_q = pose.pose.orientation;
-      const double current_yaw = std::atan2(
-        2.0 * (current_q.w * current_q.z + current_q.x * current_q.y),
-        1.0 - 2.0 * (current_q.y * current_q.y + current_q.z * current_q.z));
-      const double heading_error = std::abs(std::atan2(
-        std::sin(current_yaw - reference_yaw),
-        std::cos(current_yaw - reference_yaw)));
-      const double heading_tolerance =
-        std::clamp(lap_heading_tolerance_deg_, 1.0, 180.0) * M_PI / 180.0;
-      if (std::abs(crossing_lateral) <= std::max(0.1, lap_line_half_width_) &&
-          lap_traveled_distance_ >= std::max(0.0, lap_min_distance_) &&
-          elapsed >= std::max(0.0, lap_min_duration_sec_) &&
-          heading_error <= heading_tolerance)
-      {
-        ++lap_count_;
-        publishLapCount();
-        RCLCPP_INFO(
-          get_logger(),
-          "Trackdrive lap %u/%d complete: %.2f s, %.1f m.",
-          lap_count_, std::max(1, trackdrive_finish_laps_),
-          elapsed, lap_traveled_distance_);
-
-        lap_line_armed_ = false;
-        lap_traveled_distance_ = 0.0;
-        lap_started_at_ = now();
-        advanceRaceWhenReady();
-        if (lap_count_ >= static_cast<uint32_t>(
-            std::max(1, trackdrive_finish_laps_)))
-        {
-          transitionTo(State::FINISH);
-        }
-      }
-    }
-  }
-
-  previous_lap_pose_ = pose;
-}
-
-void MissionManager::publishLapCount()
-{
-  std_msgs::msg::UInt32 msg;
-  msg.data = lap_count_;
-  lap_count_pub_->publish(msg);
 }
 
 void MissionManager::onEmergency(const std_msgs::msg::Bool::SharedPtr msg)

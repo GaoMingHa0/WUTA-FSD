@@ -5,6 +5,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "wuta_msgs/msg/mission_state.hpp"
@@ -22,7 +23,8 @@ namespace ndt_localization
  * Loads a prior point cloud map (built by MapSaver during EXPLORE) and
  * runs NDT scan matching on each incoming LiDAR frame to estimate pose.
  *
- * Only active when MissionState == RACE (LOC_NDT mode).
+ * Only active when localization_manager selects LOC_NDT on
+ * /system/localization_mode.
  * Output: /ndt/pose → consumed by LocalizationManager.
  *
  * Initial pose must be provided via /initialpose (e.g. from RViz2 or
@@ -42,7 +44,7 @@ private:
   void loadMap();
   void onPointCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
   void onInitialPose(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
-  void onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg);
+  void onLocalizationMode(const std_msgs::msg::UInt8::SharedPtr msg);
 
   void runNDT(const sensor_msgs::msg::PointCloud2::SharedPtr scan);
   void publishPose(const Eigen::Matrix4f & transform, const rclcpp::Time & stamp);
@@ -75,7 +77,7 @@ private:
   // Subscribers
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr init_pose_sub_;
-  rclcpp::Subscription<wuta_msgs::msg::MissionState>::SharedPtr mission_sub_;
+  rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr mode_sub_;
 
   // Publishers
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;

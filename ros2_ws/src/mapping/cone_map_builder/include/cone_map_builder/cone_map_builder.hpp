@@ -67,6 +67,7 @@ private:
   void addColorVote(TrackedCone & tracked, uint8_t color) const;
   uint8_t majorityColor(const TrackedCone & tracked) const;
   bool hasMinimumConesForClosure() const;
+  bool coneMapQualityPasses(const wuta_msgs::msg::ConeMap & map) const;
   bool mappingPaused() const;
   bool checkLoopClosure();
   void closeMap(const char * reason);
@@ -88,6 +89,8 @@ private:
   bool departed_start_{false};  // 排除静止定位噪声累加造成的假闭环
   bool mapping_pose_ready_{false};
   bool formal_mapping_lap_completed_{false};
+  bool quality_reported_{false};
+  bool last_quality_ok_{false};
   double traveled_distance_{0.0};
   geometry_msgs::msg::PoseStamped last_mapping_pose_;
   std::atomic<int64_t> mapping_pause_until_ns_{0};
@@ -104,6 +107,10 @@ private:
   double loop_closure_distance_{3.0};  // m — distance to start to trigger loop closure
   int min_cones_for_closure_{10};      // Minimum cones before loop closure is considered
   int mapping_laps_{1};                // Formal laps required before freezing the map
+  int min_red_cones_{12};              // Minimum red boundary cones in a published map
+  int min_blue_cones_{12};             // Minimum blue boundary cones in a published map
+  double min_map_average_confidence_{0.40};
+  double min_map_color_balance_{0.35};
   bool assign_colors_{true};           // Assign red-left/blue-right only for UNKNOWN observations
   double tf_lookup_timeout_sec_{0.1};  // Wait for EKF TF at the sensor stamp
   bool use_latest_tf_fallback_{false};  // Unsafe compatibility fallback; disabled by default

@@ -1,0 +1,16 @@
+# 定位管理与正式计圈参数；ready 结论供任务机做发车门控。
+localization_manager:
+  ros__parameters:
+    # ---------- 定位就绪 ----------
+    min_localization_confidence: 0.45  # 位姿置信度下限
+    localization_timeout_sec: 0.50  # s，位姿超时判定
+
+    # ---------- 定位模式 ----------
+    prefer_ndt_in_race: false  # RACE 阶段有先验地图时是否切 NDT；M1 默认关闭
+
+    # ---------- 正式计圈 ----------
+    lap_min_duration_sec: 10.0  # s，单圈最短时间
+    lap_min_distance: 30.0  # m，单圈最短里程
+    lap_arm_distance: 10.0  # m，离开终点线该距离后重新武装
+    lap_line_half_width: 4.0  # m，终点线半宽
+    lap_heading_tolerance_deg: 75.0  # deg，过线航向偏差上限

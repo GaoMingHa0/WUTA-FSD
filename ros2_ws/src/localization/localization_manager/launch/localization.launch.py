@@ -31,6 +31,10 @@ def generate_launch_description():
         FindPackageShare('localization_manager'), 'config', 'ekf.yaml'
     ])
 
+    manager_config = PathJoinSubstitution([
+        FindPackageShare('localization_manager'), 'config', 'localization_manager.yaml'
+    ])
+
     # KISS-ICP node (from kiss-icp package)
     kiss_icp_node = Node(
         package='kiss_icp',
@@ -67,6 +71,7 @@ def generate_launch_description():
         package='localization_manager',
         executable='localization_manager_node',
         name='localization_manager',
+        parameters=[manager_config],
         output='screen',
     )
 

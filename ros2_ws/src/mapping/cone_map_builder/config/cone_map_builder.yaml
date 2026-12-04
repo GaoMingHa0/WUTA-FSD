@@ -1,52 +1,42 @@
+# 建图参数；闭环质量结论写入 ConeMap.quality_ok，供任务机判断 RACE 门控。
 cone_map_builder:
   ros__parameters:
-    # Cone merging: keep this below tight-corner cone spacing. A large radius
-    # (for example 1.2 m) can merge neighbouring cones in Trackdrive hairpins
-    # and make the online centerline disappear or fold back.
-    merge_distance: 0.5         # m
-    # A separate, still sub-spacing radius removes parallel tracks created by
-    # localization corrections after their running centroids have stabilized.
-    consolidation_distance: 1.0 # m
+    # ---------- 锥桶融合 ----------
+    merge_distance: 0.5  # m，同锥合并半径；须小于急弯锥距
+    consolidation_distance: 1.0  # m，定位修正后平行轨迹清理半径；须小于锥距
+    min_hit_count: 3  # 次，锥桶最少观测次数
 
-    # Only publish cones seen at least this many times (noise filter)
-    min_hit_count: 3
+    # ---------- 闭环检测 ----------
+    loop_closure_distance: 3.0  # m，距起点该范围内尝试闭环
+    min_cones_for_closure: 10  # 个，闭环所需最少已确认锥桶
+    mapping_laps: 1  # 圈，正式圈次达到该值后冻结地图
+    start_skip_distance: 30.0  # m，累计里程达到该值后才允许闭环
 
-    # Loop closure detection
-    loop_closure_distance: 3.0  # m — distance back to start position
-    min_cones_for_closure: 10   # Minimum confirmed cones before checking closure
-    mapping_laps: 1             # Freeze when formal /system/lap_count reaches this
-    start_skip_distance: 30.0   # m — accumulated travel required before closure
-    loop_closure_heading_tolerance_deg: 60.0 # require start-direction agreement
+    # ---------- 闭环质量门槛 ----------
+    min_red_cones: 12  # 个，红锥最少数量
+    min_blue_cones: 12  # 个，蓝锥最少数量
+    min_map_average_confidence: 0.40  # 红蓝锥平均置信度下限
+    min_map_color_balance: 0.35  # 红蓝数量平衡度下限（少/多）
+    loop_closure_heading_tolerance_deg: 60.0  # deg，闭环航向偏差上限
 
-    # Color heuristic: preserve upstream red/blue/yellow/orange colors, and only
-    # assign red=left/blue=right when a detection arrives as UNKNOWN.
-    # Set false once camera/detection_fusion provides complete colors.
-    assign_colors: true
+    # ---------- 颜色 ----------
+    assign_colors: true  # UNKNOWN 锥按红左蓝右分配颜色
 
-    # Sensor messages retain acquisition timestamps. Only the TF at that
-    # timestamp is valid for map integration; missing transforms are queued
-    # briefly and retried instead of using a motion-biased latest TF.
-    tf_lookup_timeout_sec: 0.1
-    use_latest_tf_fallback: false
-    pending_detection_timeout_sec: 0.5
-    max_pending_detections: 20
+    # ---------- 时间戳与 TF ----------
+    tf_lookup_timeout_sec: 0.1  # s，按采样时刻查询 TF 的最长等待
+    use_latest_tf_fallback: false  # 缺采样时刻 TF 时是否退回最新 TF
+    pending_detection_timeout_sec: 0.5  # s，待补 TF 检测的最长缓存时间
+    max_pending_detections: 20  # 个，待补 TF 检测队列上限
 
-    # A valid sensor-time TF cannot make a catastrophically wrong EKF pose
-    # correct. Reject that interval rather than adding a second copy of the
-    # same physical cones at the jumped map location.
-    # Base allowance plus stamped elapsed time * max speed distinguishes an
-    # actual discontinuity from a delayed callback at racing speed.
-    localization_jump_threshold: 1.0  # m base allowance
-    localization_jump_max_speed: 15.0 # m/s plausible motion allowance
-    localization_jump_cooldown_sec: 2.0
+    # ---------- 定位跳变防护 ----------
+    localization_jump_threshold: 1.0  # m，跳变基础容差
+    localization_jump_max_speed: 15.0  # m/s，合理运动速度上限
+    localization_jump_cooldown_sec: 2.0  # s，判定跳变后暂停建图时长
 
-    # At closure, remove only a small, clearly separated cluster of weak
-    # tracks. This rejects short localization-transient ghosts without using
-    # track truth or raising min_hit_count for normally visible cones.
-    closure_low_support_ratio: 0.15
-    closure_low_support_separation_ratio: 2.0
-    closure_low_support_max_fraction: 0.10
-    closure_low_support_min_tracks: 3
+    # ---------- 闭环弱轨迹清理 ----------
+    closure_low_support_ratio: 0.15  # 弱轨迹支持度阈值（相对支持度中位数）
+    closure_low_support_separation_ratio: 2.0  # 强/弱支持度最小分离倍数
+    closure_low_support_max_fraction: 0.10  # 单次最多清理的弱轨迹比例
+    closure_low_support_min_tracks: 3  # 条，少于该数量的弱轨迹不清理
 
-    # Path to save cone map YAML when loop is closed
-    map_save_path: "/tmp/wuta_cone_map.yaml"
+    map_save_path: "/tmp/wuta_cone_map.yaml"  # 闭环地图 YAML 保存路径

@@ -1,44 +1,39 @@
+# EKF 定位参数；EKF 独占发布 odom→base_link。
 ekf_node:
   ros__parameters:
-    frequency: 50.0          # Hz
-    sensor_timeout: 0.1      # s — declare sensor lost after this
-    two_d_mode: false        # Keep 3D (track surface not perfectly flat)
-    publish_tf: true
+    frequency: 50.0  # Hz，滤波频率
+    sensor_timeout: 0.1  # s，输入超时判定
+    two_d_mode: false  # 保持 3D（赛道有起伏）
+    publish_tf: true  # 发布 odom→base_link
     map_frame: map
     odom_frame: odom
     base_link_frame: base_link
-    world_frame: odom        # EKF is the sole publisher of odom→base_link
+    world_frame: odom  # 无全局地图融合，world 取 odom
 
-    # --- Input 0: KISS-ICP odometry ---
-    # Optional high-frequency local velocity derived from sanitized KISS pose
-    # increments. KISS never competes with the absolute INS pose below.
+    # ---------- 输入 0：KISS-ICP 里程计 ----------
     odom0: /kiss/odometry_sanitized
     odom0_config:
       #    x      y      z
       [false, false, false,
-      #  roll  pitch    yaw
+      #  roll  pitch   yaw
          false, false, false,
-      # The sanitizer derives body-frame planar velocity from accepted steps.
       #  vx     vy     vz
          true,  true,  false,
       #  vroll vpitch  vyaw
          false, false, true,
       #  ax     ay     az
          false, false, false]
-    odom0_differential: false
-    odom0_relative: false
-    odom0_queue_size: 10
-    odom0_twist_rejection_threshold: 3.0
+    odom0_differential: false  # 绝对测量，不做差分
+    odom0_relative: false  # 不把首帧设为原点
+    odom0_queue_size: 10  # 消息缓冲深度
+    odom0_twist_rejection_threshold: 3.0  # m/s，速度突变拒绝门限
 
-    # --- Input 1: CG-410 INS fused pose (nav_msgs/Odometry) ---
-    # Provides: absolute position (from GNSS RTK) + orientation (from IMU fusion)
-    # Lower frequency, absolute reference, corrects KISS-ICP drift
-    # CHC driver publishes to /chcnav/odometry (converted from /chcnav/devpvt)
+    # ---------- 输入 1：CG-410 INS 融合位姿 ----------
     odom1: /chcnav/odometry
     odom1_config:
       #    x      y      z
       [true,  true,  true,
-      #  roll  pitch    yaw
+      #  roll  pitch   yaw
          true,  true,  true,
       #  vx     vy     vz
          true,  false, false,
@@ -46,16 +41,13 @@ ekf_node:
          false, false, true,
       #  ax     ay     az
          false, false, false]
-    odom1_differential: false
-    odom1_relative: false
-    odom1_queue_size: 10
-    # INS is the absolute reference in simulation/RTK operation. Keep a looser
-    # gate so normal GNSS/IMU noise is not rejected while still blocking an
-    # invalid packet.
-    odom1_pose_rejection_threshold: 5.0
+    odom1_differential: false  # 绝对测量，不做差分
+    odom1_relative: false  # 不把首帧设为原点
+    odom1_queue_size: 10  # 消息缓冲深度
+    odom1_pose_rejection_threshold: 5.0  # m，位姿新息拒绝门限
 
-    # Process noise covariance (Q matrix)
-    # Order: x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az
+    # ---------- 过程噪声协方差（Q 矩阵） ----------
+    # 顺序：x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az
     process_noise_covariance:
       [0.05, 0.0,  0.0,  0.0,  0.0,  0.0,  0.0,   0.0,   0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0,
        0.0,  0.05, 0.0,  0.0,  0.0,  0.0,  0.0,   0.0,   0.0,  0.0,  0.0,  0.0,  0.0,  0.0,  0.0,
