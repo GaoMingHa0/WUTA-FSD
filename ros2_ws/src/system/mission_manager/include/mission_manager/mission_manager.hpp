@@ -3,12 +3,12 @@
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
-#include <msg_interfaces/msg/hcinspvatzcb.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 #include <std_msgs/msg/u_int32.hpp>
 
 #include "wuta_msgs/msg/cone_map.hpp"
@@ -113,7 +113,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr lap_count_sub_;
   // 传感器数据订阅（心跳监控）
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_data_sub_;
-  rclcpp::Subscription<msg_interfaces::msg::Hcinspvatzcb>::SharedPtr imu_data_sub_;
+  rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr imu_data_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr camera_data_sub_;
 
   // Timer for periodic state broadcast

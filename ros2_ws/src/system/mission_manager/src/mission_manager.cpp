@@ -94,11 +94,11 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
       advanceWhenReady();
     });
   declare_parameter("imu_topic", "/chcnav/odometry");  // 保留部署输出配置
-  imu_data_sub_ = create_subscription<msg_interfaces::msg::Hcinspvatzcb>(
-    declare_parameter("ins_heartbeat_topic", "/chcnav/devpvt"), rclcpp::SensorDataQoS(),
-    [this](const msg_interfaces::msg::Hcinspvatzcb::SharedPtr msg) {
+  imu_data_sub_ = create_subscription<std_msgs::msg::UInt8>(
+    declare_parameter("ins_heartbeat_topic", "/chcnav/gnss_status"), rclcpp::SensorDataQoS(),
+    [this](const std_msgs::msg::UInt8::SharedPtr msg) {
       imu_last_seen_ = now();
-      gnss_status_ = static_cast<int>(msg->stat[1]);
+      gnss_status_ = static_cast<int>(msg->data);
       advanceWhenReady();
       advanceRaceWhenReady();
     });

@@ -17,11 +17,10 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from autoware_msgs.msg import Lane
 from geometry_msgs.msg import PoseStamped, TransformStamped
-from msg_interfaces.msg import Hcinspvatzcb
 from nav_msgs.msg import Odometry
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from sensor_msgs.msg import CameraInfo, PointCloud2
-from std_msgs.msg import Bool, String, UInt32
+from std_msgs.msg import Bool, String, UInt8, UInt32
 from visualization_msgs.msg import MarkerArray
 from tf2_ros import StaticTransformBroadcaster
 from wuta_msgs.msg import CameraConeDetection, CameraConeDetectionArray, Cone, ConeArray, ConeMap, MissionState
@@ -364,20 +363,20 @@ def test_mission_consumes_cone_map_quality(ros, left_color, expected_quality):
     ros.start('mission_manager', 'mission_manager_node', {'check_imu': False}, {
         '/mapping/cone_map': 'map', '/system/mission_state': 'mission',
         '/system/start_command': 'start', '/rslidar_points': 'cloud',
-        '/chcnav/devpvt': 'ins', '/system/mission_mode_cmd': 'mode',
+        '/chcnav/gnss_status': 'ins', '/system/mission_mode_cmd': 'mode',
         '/system/localization_ready': 'localization_ready'})
     maps = ros.publisher(ConeMap, 'map')
     start, loc_ready = [ros.publisher(Bool, name) for name in ('start', 'localization_ready')]
     cloud = ros.publisher(PointCloud2, 'cloud')
-    ins = ros.publisher(Hcinspvatzcb, 'ins')
+    ins = ros.publisher(UInt8, 'ins')
     mode = ros.publisher(String, 'mode')
     states = ros.received(MissionState, 'mission')
     ros.wait(lambda: all(
         p.get_subscription_count() for p in (maps, start, cloud, ins, loc_ready, mode)))
 
     def begin():
-        measurement = Hcinspvatzcb()
-        measurement.stat = [2, 4]
+        measurement = UInt8()
+        measurement.data = 4
         ins.publish(measurement)
         cloud.publish(PointCloud2())
         loc_ready.publish(Bool(data=True))
@@ -497,12 +496,12 @@ def test_mission_finishes_on_formal_lap_count(ros):
     }, {
         '/system/mission_state': 'mission', '/system/lap_count': 'lap',
         '/system/mission_mode_cmd': 'mode', '/system/start_command': 'start',
-        '/rslidar_points': 'cloud', '/chcnav/devpvt': 'ins',
+        '/rslidar_points': 'cloud', '/chcnav/gnss_status': 'ins',
         '/system/localization_ready': 'localization_ready',
     })
     start, ready = [ros.publisher(Bool, name) for name in ('start', 'localization_ready')]
     cloud = ros.publisher(PointCloud2, 'cloud')
-    ins = ros.publisher(Hcinspvatzcb, 'ins')
+    ins = ros.publisher(UInt8, 'ins')
     mode = ros.publisher(String, 'mode')
     laps = ros.publisher(UInt32, 'lap', latched=True)
     states = ros.received(MissionState, 'mission')
@@ -510,8 +509,8 @@ def test_mission_finishes_on_formal_lap_count(ros):
         p.get_subscription_count() for p in (start, ready, cloud, ins, mode, laps)))
 
     def begin():
-        measurement = Hcinspvatzcb()
-        measurement.stat = [2, 4]
+        measurement = UInt8()
+        measurement.data = 4
         ins.publish(measurement)
         cloud.publish(PointCloud2())
         ready.publish(Bool(data=True))
