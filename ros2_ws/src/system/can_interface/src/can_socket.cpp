@@ -43,7 +43,6 @@ bool CanSocket::open(const std::string & device)
     return false;
   }
 
-  // 非阻塞：无数据时 read 立即返回，保证轮询节拍稳定
   const int flags = fcntl(sock_, F_GETFL, 0);
   if (flags < 0 || fcntl(sock_, F_SETFL, flags | O_NONBLOCK) < 0) {
     close();

@@ -26,7 +26,6 @@ public:
 private:
   using State = wuta_msgs::msg::MissionState;
 
-  // State machine
   uint8_t current_state_{State::IDLE};
   uint8_t mission_mode_{State::MISSION_TRACKDRIVE};
   uint8_t localization_mode_{State::LOC_KISS_ICP};
@@ -34,7 +33,6 @@ private:
   void transitionTo(uint8_t new_state);
   void publishState();
 
-  // Normal mission callbacks
   void onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr msg);
   void onEmergency(const std_msgs::msg::Bool::SharedPtr msg);
   void onMissionModeCmd(const std_msgs::msg::String::SharedPtr msg);
@@ -57,17 +55,12 @@ private:
   void advanceWhenReady();
   void advanceRaceWhenReady();
 
-  // ---------------------------------------------------------------------------
-  // 开机传感器自检（心跳监控）
-  // 各设备话题按参数开关启用，超时/未上线 → EMERGENCY + 发布 devices_inspection
-  // ---------------------------------------------------------------------------
   void onLidarData(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
   void onImuData(const nav_msgs::msg::Odometry::SharedPtr msg);
   void onCameraData(const sensor_msgs::msg::Image::SharedPtr msg);  // 预留
   void selfCheckTick();
   void publishDevicesInspection(bool ok, const std::vector<std::string> & failures);
 
-  // System readiness flags
   bool lidar_ready_{false};
   bool localization_ready_{false};
   bool map_closed_{false};
@@ -77,12 +70,9 @@ private:
   uint32_t go_received_count_{0};  // Diagnostic counter; includes consumed GO events.
   bool start_requested_{false};   // RES GO 放行（0x1E4 Byte1=0x13 → /system/start_command）
 
-  // Formal lap count reported by localization_manager. Mission only consumes
-  // the conclusion and owns the Trackdrive finish threshold.
   uint32_t lap_count_{0};
   int trackdrive_finish_laps_{3};
 
-  // 开机传感器自检（心跳监控）参数与状态
   bool check_lidar_{false};   // M1；关闭故障检查仍需点云心跳才能发车
   bool check_imu_{true};      // CGI-410
   bool check_camera_{false};  // 预留
@@ -96,13 +86,10 @@ private:
   bool sensor_fault_{false};          // 故障锁，置位后保持 EMERGENCY
   rclcpp::Time startup_time_;
 
-  // Publishers
   rclcpp::Publisher<wuta_msgs::msg::MissionState>::SharedPtr state_pub_;
   rclcpp::Publisher<wuta_msgs::msg::DevicesInspection>::SharedPtr devices_inspection_pub_;
-  // 急停总线：自检失败与本节点收到的 RES 急停共用；controller 据此归零
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr emergency_pub_;
 
-  // Subscribers
   rclcpp::Subscription<wuta_msgs::msg::ConeMap>::SharedPtr cone_map_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr localization_status_sub_;
@@ -111,12 +98,10 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_complete_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr global_centerline_ready_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr lap_count_sub_;
-  // 传感器数据订阅（心跳监控）
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_data_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr imu_data_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr camera_data_sub_;
 
-  // Timer for periodic state broadcast
   rclcpp::TimerBase::SharedPtr state_timer_;
   rclcpp::TimerBase::SharedPtr selfcheck_timer_;
 };

@@ -17,7 +17,6 @@ NdtLocalization::NdtLocalization(const rclcpp::NodeOptions & options)
   max_iterations_     = declare_parameter("max_iterations",     max_iterations_);
   scan_voxel_size_    = declare_parameter("scan_voxel_size",    scan_voxel_size_);
 
-  // Configure NDT
   ndt_.setResolution(ndt_resolution_);
   ndt_.setStepSize(step_size_);
   ndt_.setTransformationEpsilon(transform_epsilon_);
@@ -25,7 +24,6 @@ NdtLocalization::NdtLocalization(const rclcpp::NodeOptions & options)
 
   map_cloud_ = std::make_shared<PointCloud>();
 
-  // Subscribers
   cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
     "/hesai/pandar", rclcpp::SensorDataQoS(),
     std::bind(&NdtLocalization::onPointCloud, this, std::placeholders::_1));
@@ -39,7 +37,6 @@ NdtLocalization::NdtLocalization(const rclcpp::NodeOptions & options)
     rclcpp::QoS(1).reliable().transient_local(),
     std::bind(&NdtLocalization::onLocalizationMode, this, std::placeholders::_1));
 
-  // Publishers
   pose_pub_         = create_publisher<geometry_msgs::msg::PoseStamped>("/ndt/pose", 10);
   path_pub_         = create_publisher<nav_msgs::msg::Path>("/ndt/path", 10);
   aligned_cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/ndt/aligned_cloud", 10);
@@ -85,7 +82,6 @@ void NdtLocalization::onInitialPose(
   const auto & p = msg->pose.pose.position;
   const auto & q = msg->pose.pose.orientation;
 
-  // Build initial transform from pose
   const double yaw = std::atan2(
     2.0 * (q.w * q.z + q.x * q.y),
     1.0 - 2.0 * (q.y * q.y + q.z * q.z));
@@ -111,11 +107,9 @@ void NdtLocalization::onPointCloud(const sensor_msgs::msg::PointCloud2::SharedPt
 
 void NdtLocalization::runNDT(const sensor_msgs::msg::PointCloud2::SharedPtr scan_msg)
 {
-  // 1. Convert to PCL
   PointCloud::Ptr scan(new PointCloud);
   pcl::fromROSMsg(*scan_msg, *scan);
 
-  // 2. Downsample scan
   pcl::VoxelGrid<pcl::PointXYZ> vg;
   vg.setInputCloud(scan);
   vg.setLeafSize(scan_voxel_size_, scan_voxel_size_, scan_voxel_size_);
@@ -127,7 +121,6 @@ void NdtLocalization::runNDT(const sensor_msgs::msg::PointCloud2::SharedPtr scan
     return;
   }
 
-  // 3. Run NDT matching
   ndt_.setInputSource(scan_filtered);
 
   PointCloud::Ptr aligned(new PointCloud);
@@ -145,13 +138,10 @@ void NdtLocalization::runNDT(const sensor_msgs::msg::PointCloud2::SharedPtr scan
       "NDT fitness score high: %.3f (localization may be unreliable)", score);
   }
 
-  // 4. Update current transform
   current_transform_ = ndt_.getFinalTransformation();
 
-  // 5. Publish
   publishPose(current_transform_, scan_msg->header.stamp);
 
-  // 6. Publish aligned cloud for debug
   if (aligned_cloud_pub_->get_subscription_count() > 0) {
     sensor_msgs::msg::PointCloud2 aligned_msg;
     pcl::toROSMsg(*aligned, aligned_msg);
@@ -168,12 +158,10 @@ void NdtLocalization::publishPose(
   pose_msg.header.stamp    = stamp;
   pose_msg.header.frame_id = "map";
 
-  // Extract translation
   pose_msg.pose.position.x = transform(0, 3);
   pose_msg.pose.position.y = transform(1, 3);
   pose_msg.pose.position.z = transform(2, 3);
 
-  // Extract rotation → quaternion
   Eigen::Matrix3f rot = transform.block<3, 3>(0, 0);
   Eigen::Quaternionf q(rot);
   pose_msg.pose.orientation.x = q.x();
@@ -190,7 +178,6 @@ void NdtLocalization::publishPath(const geometry_msgs::msg::PoseStamped & pose)
   path_history_.header.stamp = pose.header.stamp;
   path_history_.poses.push_back(pose);
 
-  // Keep last 500 poses
   if (path_history_.poses.size() > 500) {
     path_history_.poses.erase(path_history_.poses.begin());
   }

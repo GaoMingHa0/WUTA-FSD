@@ -67,7 +67,6 @@ bool readModeCache(const std::string & directory, const std::string & iface,
     }
     const auto pid_text=std::to_string(pid);
     if (startTicks(pid_text)!=ticks) { reason="bridge process unavailable"; return false; }
-    // A zombie has already stopped serving CAN even if /proc still exists.
     auto stat=read("/proc/"+pid_text+"/stat"); auto end=stat.rfind(')');
     if (end==std::string::npos || stat.size()<end+3 || stat[end+2]=='Z' || stat[end+2]=='X') {
       reason="bridge process stopped"; return false;

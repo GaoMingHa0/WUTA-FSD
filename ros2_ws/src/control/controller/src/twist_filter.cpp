@@ -15,13 +15,11 @@ TwistFilter::FilteredCommand TwistFilter::filter(
 {
   FilteredCommand out;
 
-  // 速度一阶平滑：加速用 accel_alpha，减速用 decel_alpha
   const double alpha = raw_velocity >= last_velocity_
     ? cfg_.accel_alpha : cfg_.decel_alpha;
   out.velocity = (1.0 - alpha) * last_velocity_ + alpha * raw_velocity;
   last_velocity_ = out.velocity;
 
-  // 转向先限幅到最大转角，再按每周期最大变化量限速
   const double bounded_angle = std::clamp(
     raw_angle, -params_.max_steer_angle, params_.max_steer_angle);
   const double max_step = max_steering_rate_deg_s_ / control_rate_hz_;

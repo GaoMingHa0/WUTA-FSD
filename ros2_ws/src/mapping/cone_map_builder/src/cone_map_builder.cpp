@@ -14,7 +14,6 @@ namespace cone_map_builder
 ConeMapBuilder::ConeMapBuilder(const rclcpp::NodeOptions & options)
 : Node("cone_map_builder", options)
 {
-  // Parameters
   merge_distance_         = declare_parameter("merge_distance",         merge_distance_);
   consolidation_distance_ = declare_parameter(
     "consolidation_distance", consolidation_distance_);
@@ -57,11 +56,9 @@ ConeMapBuilder::ConeMapBuilder(const rclcpp::NodeOptions & options)
     "loop_closure_heading_tolerance_deg", loop_closure_heading_tolerance_deg_);
   map_save_path_          = declare_parameter("map_save_path",          map_save_path_);
 
-  // TF2
   tf_buffer_   = std::make_shared<tf2_ros::Buffer>(get_clock());
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
-  // Separate callback groups so pose (50Hz) is never blocked by slow cone processing
   pose_cbg_  = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   cones_cbg_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
@@ -69,7 +66,6 @@ ConeMapBuilder::ConeMapBuilder(const rclcpp::NodeOptions & options)
   pose_opts.callback_group  = pose_cbg_;
   cones_opts.callback_group = cones_cbg_;
 
-  // Subscribers
   cones_sub_ = create_subscription<wuta_msgs::msg::ConeArray>(
     "/perception/lidar/cones", 10,
     std::bind(&ConeMapBuilder::onCones, this, std::placeholders::_1), cones_opts);
@@ -83,11 +79,9 @@ ConeMapBuilder::ConeMapBuilder(const rclcpp::NodeOptions & options)
     "/system/lap_count", latched_qos,
     std::bind(&ConeMapBuilder::onLapCount, this, std::placeholders::_1), cones_opts);
 
-  // Publishers
   map_pub_    = create_publisher<wuta_msgs::msg::ConeMap>("/mapping/cone_map", 10);
   marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("/mapping/cone_map_viz", 10);
 
-  // Publish map at 5 Hz (map doesn't need high frequency)
   publish_timer_ = create_wall_timer(
     std::chrono::milliseconds(200),
     [this]() {
@@ -98,8 +92,6 @@ ConeMapBuilder::ConeMapBuilder(const rclcpp::NodeOptions & options)
     },
     cones_cbg_);
 
-  // Retry scans whose exact-time TF was not available when they arrived.
-  // This preserves temporal correctness without blocking the sensor callback.
   tf_retry_timer_ = create_wall_timer(
     std::chrono::milliseconds(20),
     std::bind(&ConeMapBuilder::processPendingDetections, this),
@@ -110,8 +102,6 @@ ConeMapBuilder::ConeMapBuilder(const rclcpp::NodeOptions & options)
 
 void ConeMapBuilder::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
-  // The map is immutable after closure. Race-speed pose spacing and the
-  // simulator's terminal reset must not trigger mapping recovery alarms.
   if (!loop_closed_ && mapping_pose_ready_) {
     const double mapping_step = std::hypot(
       msg->pose.position.x - last_mapping_pose_.pose.position.x,
@@ -124,8 +114,6 @@ void ConeMapBuilder::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg
     if (mapping_step > allowed_step) {
       mapping_pause_until_ns_.store((now() + rclcpp::Duration::from_seconds(
         std::max(0.0, localization_jump_cooldown_sec_))).nanoseconds());
-      // Cone processing runs in another callback group. Let that group clear
-      // its queue to avoid racing a deque mutation with TF retry processing.
       discard_pending_detections_.store(true);
       RCLCPP_ERROR(
         get_logger(),
@@ -141,7 +129,6 @@ void ConeMapBuilder::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg
     const double step = std::hypot(
       msg->pose.position.x - last_travel_pose_.pose.position.x,
       msg->pose.position.y - last_travel_pose_.pose.position.y);
-    // Ignore localization discontinuities while retaining normal high-rate motion.
     if (step <= 5.0) {
       traveled_distance_ += step;
     } else {
@@ -218,15 +205,10 @@ void ConeMapBuilder::processPendingDetections()
         pending_detections_.pop_front();
         continue;
       }
-      // Preserve ordering: a later scan must not be integrated ahead of an
-      // earlier scan whose transform is still pending.
       break;
     }
     pending_detections_.pop_front();
 
-    // A noisy track can be created just outside the merge radius and later
-    // converge onto an existing track. Remove such duplicates as soon as they
-    // become compatible instead of leaving them visible until loop closure.
     online_consolidated_count_ += consolidateMap();
 
     if (formal_mapping_lap_completed_ && hasMinimumConesForClosure()) {
@@ -245,7 +227,6 @@ bool ConeMapBuilder::mappingPaused() const
 
 bool ConeMapBuilder::integrateDetections(const wuta_msgs::msg::ConeArray & cones_in_sensor_frame)
 {
-  // Transform each cone from sensor frame to map frame using TF2
   const std::string target_frame = "map";
   const std::string source_frame = cones_in_sensor_frame.header.frame_id;
 
@@ -263,9 +244,6 @@ bool ConeMapBuilder::integrateDetections(const wuta_msgs::msg::ConeArray & cones
     }
 
     try {
-      // A delayed EKF may not retain/publish the exact ground-truth stamp
-      // used by the simulated sensor.  Latest TF is a bounded-latency
-      // fallback; detections are still retained instead of being dropped.
       transform = tf_buffer_->lookupTransform(
         target_frame, source_frame,
         rclcpp::Time(0, 0, RCL_ROS_TIME),
@@ -279,13 +257,9 @@ bool ConeMapBuilder::integrateDetections(const wuta_msgs::msg::ConeArray & cones
     }
   }
 
-  // A physical cone can only account for one cluster in one LiDAR frame.
-  // Preventing a second observation in this frame from reusing the same track
-  // preserves adjacent cones whose spacing is below the merge radius.
   std::unordered_set<size_t> tracks_used_in_scan;
   std::vector<size_t> tracks_observed_in_scan;
   for (const auto & cone : cones_in_sensor_frame.cones) {
-    // Transform cone position to map frame
     geometry_msgs::msg::PointStamped pt_sensor, pt_map;
     pt_sensor.header = cones_in_sensor_frame.header;
     pt_sensor.point  = cone.position;
@@ -294,9 +268,6 @@ bool ConeMapBuilder::integrateDetections(const wuta_msgs::msg::ConeArray & cones
     const double cx = pt_map.point.x;
     const double cy = pt_map.point.y;
     const double cz = pt_map.point.z;
-    // Associate to the nearest compatible existing track, rather than the
-    // first one inside the radius. A semantic color conflict is never merged;
-    // UNKNOWN keeps the backwards-compatible geometry-only association.
     size_t best_index = cone_map_.size();
     double best_distance = merge_distance_;
     for (size_t index = 0; index < cone_map_.size(); ++index) {
@@ -338,7 +309,6 @@ bool ConeMapBuilder::integrateDetections(const wuta_msgs::msg::ConeArray & cones
       tracks_used_in_scan.insert(new_index);
       tracks_observed_in_scan.push_back(new_index);
 
-      // Record start pose on first cone detection
       if (!start_pose_set_ && cone_map_.size() == 1) {
         start_pose_ = current_pose_;
         last_travel_pose_ = current_pose_;
@@ -349,9 +319,6 @@ bool ConeMapBuilder::integrateDetections(const wuta_msgs::msg::ConeArray & cones
     }
   }
 
-  // Nearby cones seen together are distinct physical objects. Keep that
-  // evidence across future map cleanup, so a broad duplicate-cleanup radius
-  // only merges hypotheses that were never simultaneously observable.
   for (size_t i = 0; i < tracks_observed_in_scan.size(); ++i) {
     for (size_t j = i + 1; j < tracks_observed_in_scan.size(); ++j) {
       auto & first = cone_map_[tracks_observed_in_scan[i]];
@@ -376,8 +343,6 @@ uint8_t ConeMapBuilder::classifyConeObservation(const wuta_msgs::msg::Cone & con
     return cone.color;
   }
 
-  // Traditional LiDAR detection has no color.  Use the LiDAR/body-aligned
-  // lateral sign only as a fallback for those UNKNOWN observations.
   return cone.position.y >= 0.0
     ? wuta_msgs::msg::Cone::COLOR_RED
     : wuta_msgs::msg::Cone::COLOR_BLUE;
@@ -398,9 +363,6 @@ void ConeMapBuilder::updateColorEstimate(
     return;
   }
 
-  // A cone on a nearby section can be visible from the wrong side of the car
-  // for many distant frames. The side observed at the closest pass is a much
-  // stronger fallback signal for the section the vehicle is actually driving.
   const double observation_distance =
     std::hypot(observation.position.x, observation.position.y);
   if (observation_distance < tracked.closest_fallback_distance) {
@@ -475,8 +437,6 @@ bool ConeMapBuilder::checkLoopClosure()
 
   if (!hasMinimumConesForClosure()) return false;
 
-  // A Euclidean "moved away" check cannot also detect returning near the
-  // start. Accumulated travel distinguishes a completed lap from startup.
   if (traveled_distance_ < start_skip_distance_) return false;
 
   const double dx = current_pose_.pose.position.x - start_pose_.pose.position.x;
@@ -543,8 +503,6 @@ size_t ConeMapBuilder::consolidateMap()
   size_t consolidated_count = 0;
   bool merged = true;
 
-  // Separate tracks can be created while their noisy centroids are farther
-  // apart, then converge inside the normal merge radius over a full lap.
   while (merged) {
     merged = false;
     for (size_t i = 0; i < cone_map_.size() && !merged; ++i) {
@@ -743,7 +701,6 @@ void ConeMapBuilder::publishVisualization()
 {
   visualization_msgs::msg::MarkerArray marker_array;
 
-  // Delete old markers
   visualization_msgs::msg::Marker del;
   del.header.frame_id = "map";
   del.header.stamp    = now();
@@ -825,7 +782,6 @@ int main(int argc, char * argv[])
 {
   rclcpp::init(argc, argv);
   auto node = std::make_shared<cone_map_builder::ConeMapBuilder>();
-  // MultiThreadedExecutor needed to run separate callback groups concurrently
   rclcpp::executors::MultiThreadedExecutor executor;
   executor.add_node(node);
   executor.spin();

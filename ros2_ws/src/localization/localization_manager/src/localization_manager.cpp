@@ -43,27 +43,22 @@ LocalizationManager::LocalizationManager(const rclcpp::NodeOptions & options)
   lap_heading_tolerance_deg_ = declare_parameter(
     "lap_heading_tolerance_deg", lap_heading_tolerance_deg_);
 
-  // Subscriptions
   mission_sub_ = create_subscription<MissionState>(
     "/system/mission_state", 10,
     std::bind(&LocalizationManager::onMissionState, this, std::placeholders::_1));
 
-  // EKF output (robot_localization) — active in EXPLORE mode
   ekf_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     "/odometry/filtered", 10,
     std::bind(&LocalizationManager::onEkfOdom, this, std::placeholders::_1));
 
-  // NDT output — active in RACE mode
   ndt_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     "/ndt/pose", 10,
     std::bind(&LocalizationManager::onNdtPose, this, std::placeholders::_1));
 
-  // Prior-map availability only matters when NDT is selected.
   map_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
     "/ndt/map_ready", 10,
     std::bind(&LocalizationManager::onNdtMapReady, this, std::placeholders::_1));
 
-  // Publishers
   const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
   pose_pub_  = create_publisher<geometry_msgs::msg::PoseStamped>("/localization/pose", 10);
   ready_pub_ = create_publisher<std_msgs::msg::Bool>("/system/localization_ready", 10);
@@ -74,7 +69,6 @@ LocalizationManager::LocalizationManager(const rclcpp::NodeOptions & options)
   mode_pub_ = create_publisher<std_msgs::msg::UInt8>(
     "/system/localization_mode", latched_qos);
 
-  // Pose sources are event-driven; this timer only expires a stale conclusion.
   ready_timer_ = create_wall_timer(
     std::chrono::milliseconds(100),
     std::bind(&LocalizationManager::onReadyTimer, this));
@@ -101,7 +95,6 @@ void LocalizationManager::onMissionState(const MissionState::SharedPtr msg)
     publishLocalizationStatus(false, 0.0);
   }
 
-  // Entering EXPLORE starts a fresh formal lap count for Trackdrive.
   if (system_state_ == MissionState::EXPLORE &&
       previous_state != MissionState::EXPLORE &&
       mission_mode_ == MissionState::MISSION_TRACKDRIVE)
@@ -137,8 +130,6 @@ void LocalizationManager::onEkfOdom(const nav_msgs::msg::Odometry::SharedPtr msg
 {
   if (active_mode_ != MissionState::LOC_KISS_ICP) return;
   if (system_state_ == MissionState::FINISH) return;
-  // 急停后车辆仍在制动滑行：继续转发位姿供 driven trajectory 绘制，
-  // 但定位不重新标记为可用（进入 EMERGENCY 时已置为不可用）。
   const bool emergency = system_state_ == MissionState::EMERGENCY;
 
   const bool covariance_is_finite =
@@ -181,7 +172,6 @@ void LocalizationManager::onNdtPose(const geometry_msgs::msg::PoseStamped::Share
 {
   if (active_mode_ != MissionState::LOC_NDT) return;
   if (system_state_ == MissionState::FINISH) return;
-  // 急停后仍转发位姿供 driven trajectory 绘制，定位保持不可用
   const bool emergency = system_state_ == MissionState::EMERGENCY;
   if (!poseIsFinite(msg->pose)) {
     RCLCPP_ERROR_THROTTLE(
@@ -193,8 +183,6 @@ void LocalizationManager::onNdtPose(const geometry_msgs::msg::PoseStamped::Share
 
   pose_seen_ = true;
   last_pose_received_at_ = now();
-  // PoseStamped carries no covariance. NDT convergence gating remains inside
-  // ndt_localization; a published pose is treated as accepted here.
   localization_confidence_ = 1.0;
   updateLapCounter(*msg);
   pose_pub_->publish(*msg);
@@ -227,7 +215,6 @@ void LocalizationManager::updateLocalizationStatus(bool force)
     age <= std::max(0.05, localization_timeout_sec_);
   const bool confidence_ok = localization_confidence_ >=
     std::clamp(min_localization_confidence_, 0.0, 1.0);
-  // When NDT is preferred, RACE entry and RACE running require the prior map.
   const bool ndt_required = prefer_ndt_in_race_ &&
     (system_state_ == MissionState::MAPPING_DONE ||
      system_state_ == MissionState::RACE);

@@ -23,7 +23,6 @@ double normalizeAngle(double angle)
 ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
 : Node("controller_node", options)
 {
-  // 车辆参数
   VehicleParams vp;
   vp.wheel_base      = declare_parameter("vehicle.wheel_base",       vp.wheel_base);
   vp.max_steer_angle = declare_parameter("vehicle.max_steer_angle",  vp.max_steer_angle);
@@ -32,7 +31,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("Vehicle wheel_base and max_steer_angle must be finite and positive");
   }
 
-  // 控制回路与安全滤波（所有赛项共用）
   const int rate_hz = declare_parameter("control.rate_hz", 50);
   const double max_steering_rate_deg_s = declare_parameter(
     "control.max_steering_rate_deg_s", 180.0);
@@ -45,7 +43,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("Invalid control rate, steering rate or smoothing alpha");
   }
 
-  // 各赛项独立调参
   loadMissionConfig();
   brake_bench_mode_ = declare_parameter("brake_bench_mode", false);
   bench_delay_sec_ = declare_parameter("acceleration.bench_brake.delay_sec", 5.0);
@@ -63,13 +60,11 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("Invalid acceleration.bench_brake timing/opening or brake limit");
   }
 
-  // 车检参数
   inspection_throttle_ = std::clamp(
     declare_parameter<double>("inspection.throttle", inspection_throttle_), 0.0, 1.0);
   inspection_steer_amp_ = declare_parameter("inspection.steer_amplitude", inspection_steer_amp_);
   inspection_steer_period_ = declare_parameter("inspection.steer_period", inspection_steer_period_);
   inspection_duration_ = declare_parameter("inspection.duration", inspection_duration_);
-  // 由周期与时长推出频率：取整数个半周期，保证收尾正弦过零、回中无跳变
   if (inspection_steer_period_ > 0.0 && inspection_duration_ > 0.0) {
     const double half_cycles = std::max(
       1.0, std::round(2.0 * inspection_duration_ / inspection_steer_period_));
@@ -81,7 +76,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     vp, rate_hz, max_steering_rate_deg_s, filter_cfg);
   applyMissionConfig(mission_mode_);
 
-  // 订阅
   pose_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     "/localization/pose", 10,
     std::bind(&ControllerNode::onPose, this, std::placeholders::_1));
@@ -98,7 +92,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     "/system/emergency", rclcpp::QoS(1).reliable().transient_local(),
     std::bind(&ControllerNode::onEmergency, this, std::placeholders::_1));
 
-  // 发布
   cmd_pub_ = create_publisher<autoware_msgs::msg::Command>("/control/command", 10);
   if (brake_bench_mode_) {
     bench_target_pub_ = create_publisher<std_msgs::msg::UInt8>("/control/brake_bench/target", 10);
@@ -127,7 +120,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
   target_viz_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
     "/control/target_viz", 10);
 
-  // 控制定时器
   control_timer_ = create_wall_timer(
     std::chrono::milliseconds(static_cast<int64_t>(1000.0 / rate_hz)),
     std::bind(&ControllerNode::controlLoop, this));
@@ -136,7 +128,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
 
 }
 
-// 从参数读入各赛项的横向/纵向/终点配置
 void ControllerNode::loadMissionConfig()
 {
   auto load_pp_common = [this](const std::string & ns, PurePursuit::Config & c) {
@@ -157,7 +148,6 @@ void ControllerNode::loadMissionConfig()
       ns + ".pid.stop_clear_eps", m.pid_stop_clear_eps);
     m.pid_stop_clear_speed = declare_parameter(
       ns + ".pid.stop_clear_speed", m.pid_stop_clear_speed);
-    // 油门/制动限幅属于执行开度参数，按赛项分别设置。
     if (get_node_parameters_interface()->get_parameter_overrides().count(ns + ".pid.output_limit")) {
       throw std::invalid_argument(ns + ": 旧pid.output_limit已移除，请将原值分别迁移到throttle.max_opening和brake.max_opening");
     }
@@ -187,7 +177,6 @@ void ControllerNode::loadMissionConfig()
       ns + ".finish.speed_threshold", m.finish_speed_threshold);
   };
 
-  // 直线加速（动态前视）
   accel_cfg_.pp.ld_ratio = declare_parameter(
     "acceleration.pure_pursuit.lookahead_ratio", accel_cfg_.pp.ld_ratio);
   accel_cfg_.pp.min_lookahead = declare_parameter(
@@ -198,7 +187,6 @@ void ControllerNode::loadMissionConfig()
   load_pid("acceleration", accel_cfg_);
   load_finish("acceleration", accel_cfg_);
 
-  // EBS 测试（动态前视）
   ebs_cfg_.pp.ld_ratio = declare_parameter(
     "ebs.pure_pursuit.lookahead_ratio", ebs_cfg_.pp.ld_ratio);
   ebs_cfg_.pp.min_lookahead = declare_parameter(
@@ -209,14 +197,12 @@ void ControllerNode::loadMissionConfig()
   load_pid("ebs", ebs_cfg_);
   load_finish("ebs", ebs_cfg_);
 
-  // 八字绕环（固定前视）
   skidpad_lookahead_ = declare_parameter(
     "skidpad.pure_pursuit.lookahead", skidpad_lookahead_);
   load_pp_common("skidpad.pure_pursuit", skidpad_cfg_.pp);
   load_pid("skidpad", skidpad_cfg_);
   load_finish("skidpad", skidpad_cfg_);
 
-  // 高速循迹（曲率自适应前视 + 起步/丢目标）
   trackdrive_lookahead_ = declare_parameter(
     "trackdrive.pure_pursuit.max_lookahead", trackdrive_lookahead_);
   trackdrive_min_lookahead_ = declare_parameter(
@@ -349,7 +335,6 @@ double ControllerNode::computeSpeedPid(double target_speed)
   }
   const double dt = std::max(0.001, (t - pid_last_time_).seconds());
 
-  // 目标速度接近 0 且车速已接近停稳时清零积分
   if (target_speed <= pid_stop_clear_eps_ && vehicle_state_.velocity < pid_stop_clear_speed_) {
     pid_integral_ = 0.0;
   }
@@ -366,7 +351,6 @@ double ControllerNode::computeSpeedPid(double target_speed)
 
 double ControllerNode::computeThrottleBrake(double target_speed)
 {
-  // 赛项PID要求有效车速反馈；固定0.5秒超时保护，不提供额外调参入口。
   const double feedback_age = speed_feedback_available_
     ? (now() - last_speed_feedback_time_).seconds() : 0.0;
   const bool feedback_fresh = speed_feedback_available_ && std::isfinite(feedback_age) &&
@@ -381,7 +365,6 @@ double ControllerNode::computeThrottleBrake(double target_speed)
     return 0.0;
   }
   const double effort = computeSpeedPid(target_speed);
-  // 零速目标不能因噪声微分项或残余积分重新给出正驱动。
   return target_speed <= pid_stop_clear_eps_ ? std::min(0.0, effort) : effort;
 }
 
@@ -412,7 +395,6 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
   mission_mode_ = msg->mission_mode;
   bench_state_matches_ = msg->brake_bench_mode == brake_bench_mode_;
   bench_state_received_at_ = std::chrono::steady_clock::now();
-  // 双向核对运行模式；任何一端为台架时都禁止落入正常驾驶。
   if (brake_bench_mode_ || msg->brake_bench_mode) {
     enabled_ = false;
     resetSpeedPid();
@@ -447,19 +429,16 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
     msg->state == MissionState::MAPPING_DONE ||
     msg->state == MissionState::RACE);
 
-  // 赛项切换：应用对应赛项的横向/纵向调参
   if (mission_mode_ != prev_mission) {
     applyMissionConfig(mission_mode_);
     resetSpeedPid();
   }
 
-  // 未使能且非车检：复位控制状态并发布零指令
   if (!enabled_ && state_ != MissionState::INSPECTION) {
     resetControlPipeline();
     publishZeroCommand(" [inactive state]");
   }
 
-  // 进入车检：复位状态并记录起始时间
   if (state_ == MissionState::INSPECTION &&
       prev_state != MissionState::INSPECTION) {
     resetControlPipeline();
@@ -481,7 +460,6 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
 
 void ControllerNode::onEmergency(const std_msgs::msg::Bool::SharedPtr msg)
 {
-  // 急停不可恢复：只置位
   if (msg->data) emergency_ = true;
 }
 
@@ -491,14 +469,12 @@ void ControllerNode::controlLoop()
     runBrakeBench();
     return;
   }
-  // 急停：持续输出全零
   if (emergency_) {
     resetControlPipeline();
     publishZeroCommand(" [EMERGENCY zero hold]");
     return;
   }
 
-  // 车检：独立流程
   if (state_ == MissionState::INSPECTION) {
     runInspection();
     return;
@@ -514,7 +490,6 @@ void ControllerNode::controlLoop()
 
   const auto loop_time = now();
 
-  // 前视距离：各赛项覆盖（八字用固定值，循迹用曲率自适应）
   double lookahead_override = 0.0;
   if (mission_mode_ == MissionState::MISSION_SKIDPAD) {
     lookahead_override = skidpad_lookahead_;
@@ -524,7 +499,6 @@ void ControllerNode::controlLoop()
   auto raw_cmd = pure_pursuit_->compute(
     vehicle_state_, waypoints_, lookahead_override);
 
-  // 循迹用前视目标点的速度，使其在入弯前采用弯道限速
   if (mission_mode_ == MissionState::MISSION_TRACKDRIVE && raw_cmd.valid) {
     const int target_index = pure_pursuit_->targetIndex();
     if (target_index >= 0 &&
@@ -536,7 +510,6 @@ void ControllerNode::controlLoop()
     last_valid_trackdrive_cmd_ready_ = true;
   }
 
-  // 停车类赛项终点判定
   const MissionConfig & cfg = configFor(mission_mode_);
   if (cfg.has_finish &&
       pure_pursuit_->progressIndex() == static_cast<int>(waypoints_.size()) - 1 &&
@@ -557,7 +530,6 @@ void ControllerNode::controlLoop()
       (loop_time - last_valid_trackdrive_cmd_time_).seconds() <=
         std::max(0.0, trackdrive_target_loss_hold_time_);
     if (can_hold_trackdrive_cmd) {
-      // 直接回放上一条有效指令（其速度已由规划侧限速，控制侧不再二次封顶）
       raw_cmd = last_valid_trackdrive_cmd_;
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
         "No forward waypoint target available; holding last Trackdrive command at %.2f m/s.",
@@ -571,7 +543,6 @@ void ControllerNode::controlLoop()
     }
   }
 
-  // 安全滤波
   if (!std::isfinite(raw_cmd.steering_angle) || !std::isfinite(raw_cmd.velocity)) {
     resetControlPipeline();
     publishZeroCommand(" [non-finite control]");
@@ -579,7 +550,6 @@ void ControllerNode::controlLoop()
   }
   auto filtered = twist_filter_->filter(raw_cmd.steering_angle, raw_cmd.velocity);
 
-  // 发布命令
   const double throttle_brake = computeThrottleBrake(filtered.velocity);
   autoware_msgs::msg::Command cmd;
   cmd.header.stamp = loop_time;
@@ -593,7 +563,6 @@ void ControllerNode::controlLoop()
     controlLine(raw_cmd.steering_angle, raw_cmd.velocity,
       cmd.angle, cmd.speed, throttle_brake, "").c_str());
 
-  // 可视化目标点与前视圆
   if (target_viz_pub_->get_subscription_count() > 0 &&
       pure_pursuit_->targetIndex() < static_cast<int>(waypoints_.size()))
   {
@@ -636,7 +605,6 @@ void ControllerNode::runBrakeBench()
     publishBenchCommand(bench_pre_drive_opening_, 3);
     return;
   }
-  // 当前仅保留VCU制动，直接电机阶段已按用户要求停用。
   if (elapsed - bench_delay_sec_ < bench_hold_sec_) {
     publishBenchCommand(-bench_opening_, 1);
     return;
@@ -697,7 +665,6 @@ double ControllerNode::trackdriveLookahead(const rclcpp::Time & loop_time)
     return filtered_trackdrive_lookahead_;
   }
 
-  // 统计前方局部中心线的曲率：分位数抗噪，峰值项保留弯道入口预判
   std::vector<double> curvatures;
   double inspected_distance = 0.0;
   const double course = velocityCourse(
@@ -738,7 +705,6 @@ double ControllerNode::trackdriveLookahead(const rclcpp::Time & loop_time)
   const double desired = trackdrive_lookahead_ - curvature_ratio *
     (trackdrive_lookahead_ - trackdrive_min_lookahead_);
 
-  // 限制前视变化率，避免地图刷新造成目标点突变
   if (last_trackdrive_lookahead_time_.nanoseconds() != 0) {
     const double dt = std::max(0.0, (loop_time - last_trackdrive_lookahead_time_).seconds());
     const double max_change = trackdrive_lookahead_rate_limit_ * dt;
@@ -772,13 +738,11 @@ void ControllerNode::runInspection()
   if (inspection_done_published_) return;
   const double t = (now() - inspection_start_time_).seconds();
 
-  // 演示时长到达：停零并回报完成
   if (t >= inspection_duration_) {
     finishInspection();
     return;
   }
 
-  // 正弦转向，经 TwistFilter 做限幅与限速
   const double steer_deg = inspection_steer_amp_ *
     std::sin(2.0 * M_PI * inspection_steer_freq_ * t);
   const auto filtered = twist_filter_->filter(steer_deg, 0.0);
@@ -841,7 +805,6 @@ void ControllerNode::publishVisualization(double target_x, double target_y)
   m.color.r = 1.0f; m.color.g = 0.3f; m.color.b = 0.0f; m.color.a = 1.0f;
   arr.markers.push_back(m);
 
-  // 前视圆
   visualization_msgs::msg::Marker circle;
   circle.header = m.header;
   circle.ns   = "pp_lookahead";

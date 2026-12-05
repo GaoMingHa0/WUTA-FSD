@@ -44,7 +44,6 @@ using State = wuta_msgs::msg::MissionState;
 PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
 : Node("path_generator_node", options)
 {
-  // TRACKDRIVE / EXPLORE（第1圈，建图/探索圈）速度配置
   trackdrive_explore_max_velocity_ = declare_parameter(
     "trackdrive.speed.explore.max_velocity", trackdrive_explore_max_velocity_);
   trackdrive_explore_min_velocity_ = declare_parameter(
@@ -52,7 +51,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   trackdrive_explore_lateral_accel_limit_ = declare_parameter(
     "trackdrive.speed.explore.lateral_accel_limit",
     trackdrive_explore_lateral_accel_limit_);
-  // TRACKDRIVE / RACE（比赛圈）速度配置
   trackdrive_race_lap2_max_velocity_ = declare_parameter(
     "trackdrive.speed.race.lap2_max_velocity", trackdrive_race_lap2_max_velocity_);
   trackdrive_race_lap3_max_velocity_ = declare_parameter(
@@ -61,31 +59,26 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     "trackdrive.speed.race.min_velocity", trackdrive_race_min_velocity_);
   trackdrive_race_lateral_accel_limit_ = declare_parameter(
     "trackdrive.speed.race.lateral_accel_limit", trackdrive_race_lateral_accel_limit_);
-  // 起步限速（距离制）：进入循迹后前段距离限速
   trackdrive_launch_velocity_ = declare_parameter(
     "trackdrive.speed.launch.velocity", trackdrive_launch_velocity_);
   trackdrive_launch_distance_ = declare_parameter(
     "trackdrive.speed.launch.distance", trackdrive_launch_distance_);
-  // 路径生成（所有状态共用）
   trackdrive_resample_spacing_ = declare_parameter(
     "trackdrive.path.resample_spacing", trackdrive_resample_spacing_);
   trackdrive_min_forward_target_ = declare_parameter(
     "trackdrive.path.min_forward_target", trackdrive_min_forward_target_);
   trackdrive_full_speed_forward_distance_ = declare_parameter(
     "trackdrive.path.full_speed_forward_distance", trackdrive_full_speed_forward_distance_);
-  // 降级限速（短中心线 / 低置信度共用）
   trackdrive_degraded_velocity_ = declare_parameter(
     "trackdrive.speed.degraded_velocity", trackdrive_degraded_velocity_);
   trackdrive_short_centerline_points_ = declare_parameter(
     "trackdrive.path.short_centerline_points", trackdrive_short_centerline_points_);
-  // 置信度 → 速度映射
   trackdrive_confidence_slow_threshold_ = declare_parameter(
     "trackdrive.speed.confidence.slow_threshold", trackdrive_confidence_slow_threshold_);
   trackdrive_confidence_full_threshold_ = declare_parameter(
     "trackdrive.speed.confidence.full_threshold", trackdrive_confidence_full_threshold_);
   trackdrive_confidence_timeout_sec_ = declare_parameter(
     "trackdrive.speed.confidence.timeout_sec", trackdrive_confidence_timeout_sec_);
-  // 全局冻结中心线
   trackdrive_global_horizon_distance_ = declare_parameter(
     "trackdrive.global.horizon_distance", trackdrive_global_horizon_distance_);
   trackdrive_global_search_points_ = declare_parameter(
@@ -95,12 +88,10 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   trackdrive_global_publish_period_sec_ = declare_parameter(
     "trackdrive.global.publish_period_sec", trackdrive_global_publish_period_sec_);
 
-  // MAP ORIGIN（地图坐标系锚点，仅声明/校验）
   map_origin_.x = declare_parameter("map_origin.x", map_origin_.x);
   map_origin_.y = declare_parameter("map_origin.y", map_origin_.y);
   map_origin_.yaw = declare_parameter("map_origin.yaw", map_origin_.yaw);
 
-  // 读取一组锚点（所选参考系坐标）
   const auto read_anchor = [this](const std::string & prefix) {
       Anchor anchor;
       anchor.x = declare_parameter(prefix + ".x", anchor.x);
@@ -112,7 +103,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
       return anchor;
     };
 
-  // SKIDPAD（八字绕环）
   skidpad_radius_ = declare_parameter("skidpad.geometry.radius", skidpad_radius_);
   skidpad_points_ = declare_parameter("skidpad.geometry.points", skidpad_points_);
   skidpad_crossing_ = read_anchor("skidpad.geometry.crossing");
@@ -137,7 +127,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("Invalid skidpad.u_turn_test geometry/speed or entry anchor");
   }
 
-  // 通用：RViz 轨迹可视化
   driven_trajectory_smoothing_alpha_ = declare_parameter(
     "driven_trajectory.smoothing_alpha", driven_trajectory_smoothing_alpha_);
   driven_trajectory_min_distance_ = declare_parameter(
@@ -147,7 +136,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   driven_trajectory_display_window_m_ = declare_parameter(
     "driven_trajectory.display_window_m", driven_trajectory_display_window_m_);
 
-  // 通用：轨迹/路径记录（落盘，仅离线分析用）
   record_run_dir_ = declare_parameter("record.run_dir", std::string{});
   record_enabled_ = declare_parameter("record.enabled", record_enabled_);
   record_dir_template_ = declare_parameter("record.dir", record_dir_template_);
@@ -158,7 +146,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   record_max_mb_ = declare_parameter("record.max_mb", record_max_mb_);
   record_attach_stamps_ = declare_parameter("record.attach_stamps", record_attach_stamps_);
 
-  // 固定路径的参考系入口统一验证。
   const auto read_frame = [this](const std::string & mission, std::string & frame) {
       frame = declare_parameter<std::string>(mission + ".anchor_frame", frame);
       if (frame != "start_pose" && frame != "map") {
@@ -169,7 +156,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   read_frame("acceleration", acceleration_anchor_frame_);
   read_frame("ebs", ebs_anchor_frame_);
 
-  // ACCELERATION（直线加速）
   acceleration_entry_ = read_anchor("acceleration.anchor.entry");
   acceleration_brake_ = read_anchor("acceleration.anchor.brake");
   acceleration_stop_ = read_anchor("acceleration.anchor.stop");
@@ -190,7 +176,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
       "cone-directed acceleration requires start_pose and increasing collinear X anchors (Y=0)");
   }
 
-  // EBS 测试参数（赛规 7.5），结构复用 acceleration
   ebs_entry_ = read_anchor("ebs.anchor.entry");
   ebs_brake_ = read_anchor("ebs.anchor.brake");
   ebs_stop_ = read_anchor("ebs.anchor.stop");
@@ -200,7 +185,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     get_logger(), "Map origin declared at (%.3f, %.3f, yaw=%.3f).",
     map_origin_.x, map_origin_.y, map_origin_.yaw);
 
-  // Subscribers
   mission_sub_ = create_subscription<State>(
     "/system/mission_state", 10,
     std::bind(&PathGeneratorNode::onMissionState, this, std::placeholders::_1));
@@ -232,7 +216,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     "/system/lap_count", status_qos,
     std::bind(&PathGeneratorNode::onLapCount, this, std::placeholders::_1));
 
-  // 记录用：车速与控制指令。仅在记录开启时订阅，避免影响正常运行功能。
   if (record_enabled_) {
     chcnav_velocity_sub_ = create_subscription<geometry_msgs::msg::TwistStamped>(
       "/chcnav/velocity", 10,
@@ -242,16 +225,14 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
       std::bind(&PathGeneratorNode::onControlCommand, this, std::placeholders::_1));
   }
 
-  // Publisher — final_waypoints consumed by controller
   waypoints_pub_ = create_publisher<autoware_msgs::msg::Lane>("/planning/final_waypoints", 10);
 
-  // Visualization — LINE_STRIP through planned waypoints
   viz_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
     "/planning/final_waypoints_viz", 10);
 
-  // Visualization — driven trajectory growing behind the vehicle
   trajectory_viz_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
-    "/planning/driven_trajectory_viz", 10);
+    "/planning/driven_trajectory_viz",
+    rclcpp::QoS(1).reliable().transient_local());
 
   RCLCPP_INFO(get_logger(), "PathGeneratorNode ready.");
 }
@@ -271,7 +252,6 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
     return;
   }
 
-  // 急停后车辆仍在制动滑行，继续记录轨迹；FINISH 为任务终态则停止追加
   if (system_state_ == State::FINISH) return;
 
   current_pose_ = *msg;
@@ -280,9 +260,6 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
   updateTrackdriveLaunchDistance(*msg);
   appendDrivenRecord(*msg);
 
-  // Smooth and spatially decimate the visualization history.  The raw pose
-  // still reaches the controller unchanged; this only makes the RViz line
-  // readable when the simulated INS supplies independent measurement noise.
   geometry_msgs::msg::Point pt;
   pt.x = msg->pose.position.x;
   pt.y = msg->pose.position.y;
@@ -294,7 +271,6 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
         std::max(0.1, driven_trajectory_max_step_);
   if (trajectory_jump)
   {
-    // 重新同步滤波器，避免高速下永久自锁
     filtered_trajectory_point_ = pt;
     last_trajectory_point_ = pt;
     RCLCPP_WARN_THROTTLE(
@@ -324,7 +300,6 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
       trajectory_.push_back(filtered_trajectory_point_);
       last_trajectory_point_ = filtered_trajectory_point_;
 
-      // 显示窗口：仅保留最近 display_window_m 米，避免内存无界增长
       const double window = std::max(0.0, driven_trajectory_display_window_m_);
       if (window > 0.0 && trajectory_.size() > 2) {
         double total = 0.0;
@@ -341,7 +316,6 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
         }
       }
 
-      // Publish every few points so RViz can discover the topic before subscribing
       if (trajectory_.size() % 3 == 0)
       {
         publishTrajectory();
@@ -406,7 +380,6 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
   mission_mode_  = msg->mission_mode;
   system_state_  = msg->state;
   if (!was_active && trackdriveStateActive()) {
-    // 新任务重新冻结；EXPLORE/MAPPING_DONE/RACE之间切换保持同一参考。
     skidpad_path_ready_ = false;
     acceleration_path_ready_ = false;
     ebs_path_ready_ = false;
@@ -426,12 +399,10 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     closeRecordFiles();  // 赛项切换：结束上一赛项的记录，下一帧按新赛项另开目录
   }
 
-  // FINISH：收尾落盘
   if (system_state_ == State::FINISH) {
     closeRecordFiles();
   }
 
-  // Trigger non-trackdrive paths when system is active
   if (!trackdriveStateActive()) return;
 
   if (mission_mode_ == State::MISSION_SKIDPAD) {
@@ -451,10 +422,8 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     waypoints_pub_->publish(lane);
     publishVisualization(lane, 0.0f, 1.0f, 1.0f);  // cyan for skidpad
   } else if (mission_mode_ == State::MISSION_ACCELERATION) {
-    // 启动时只转换一次；车辆随后移动/转向不会改变终点。
     if (!acceleration_path_ready_) {
       if (acceleration_use_cone_direction_) {
-        // Clear any cached path from the previous mission while waiting for this fit.
         autoware_msgs::msg::Lane pending;
         pending.header.frame_id = "map";
         pending.header.stamp = now();
@@ -483,7 +452,6 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
             "Acceleration direction rejected: heading delta=%.3f rad, start offset=%.3f m.", delta, lateral);
           return;
         }
-        // Project the launch position onto the fitted centerline; retain configured distances.
         reference.x += std::sin(yaw)*lateral;
         reference.y -= std::cos(yaw)*lateral;
         reference.yaw = yaw;
@@ -500,7 +468,6 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     waypoints_pub_->publish(lane);
     publishVisualization(lane, 1.0f, 0.5f, 0.0f);  // orange for acceleration
   } else if (mission_mode_ == State::MISSION_EBS_TEST) {
-    // 固定路径（同 acceleration），避免跟随定位位姿重生成导致终点漂移
     if (!ebs_path_ready_) {
       Anchor reference;
       if (!resolvePathReference(ebs_anchor_frame_, reference)) return;
@@ -516,7 +483,6 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     waypoints_pub_->publish(lane);
     publishVisualization(lane, 0.8f, 0.8f, 0.0f);  // yellow for EBS
   }
-  // TRACKDRIVE: forwarded by onCenterline callback
 }
 
 void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr msg)
@@ -532,7 +498,6 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
     acceleration_direction_received_at_ = now();
     return;
   }
-  // Only forward trackdrive centerline
   if (mission_mode_ != State::MISSION_TRACKDRIVE) return;
   if (!trackdriveStateActive()) return;
 
@@ -545,7 +510,6 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
   if (global_centerline_ready_ || closed_map_lane) {
     global_trackdrive_lane_ = *msg;
     global_trackdrive_lane_ready_ = msg->waypoints.size() >= 3;
-    // 规划参考线（冻结全局中心线）落盘：每次运行只记一次
     if (global_trackdrive_lane_ready_ && !trackdrive_planned_written_) {
       writePlannedRecord(plannedRowsFromLane(global_trackdrive_lane_, "reference"));
       trackdrive_planned_written_ = true;
@@ -603,7 +567,6 @@ void PathGeneratorNode::publishTrackdriveLane(
         trackdrive_degraded_velocity_, 0.0, max_velocity));
   const double safety_cap = std::min(distance_cap, confidence_cap);
   double effective_cap = safety_cap;
-  // 起步限速（距离制）：进入循迹后前段路程限速
   if (trackdrive_launch_active_ &&
       trackdrive_launch_traveled_ < std::max(0.0, trackdrive_launch_distance_) &&
       trackdrive_launch_velocity_ > 0.0)
@@ -775,7 +738,6 @@ double PathGeneratorNode::currentTrackdriveConfidence() const
     std::clamp(localization_confidence_, 0.0, 1.0));
 }
 
-// 起步限速（距离制）：进入循迹后累计行驶距离，用于限速前段路程
 void PathGeneratorNode::updateTrackdriveLaunchDistance(
   const geometry_msgs::msg::PoseStamped & pose)
 {
@@ -783,7 +745,6 @@ void PathGeneratorNode::updateTrackdriveLaunchDistance(
     mission_mode_ == State::MISSION_TRACKDRIVE && trackdriveStateActive();
 
   if (launch_phase && !trackdrive_launch_active_) {
-    // 首次进入循迹：起步限速复位
     trackdrive_launch_active_ = true;
     trackdrive_launch_traveled_ = 0.0;
     trackdrive_launch_pose_ready_ = false;
@@ -804,7 +765,6 @@ void PathGeneratorNode::updateTrackdriveLaunchDistance(
     point.x - trackdrive_launch_last_point_.x,
     point.y - trackdrive_launch_last_point_.y);
   trackdrive_launch_last_point_ = point;
-  // 定位跳变不计入累计距离
   if (step > 5.0) return;
   trackdrive_launch_traveled_ += step;
 }
@@ -987,7 +947,6 @@ void PathGeneratorNode::ensureRecordFiles()
   closeRecordFiles();
   record_mission_ = mission;
 
-  // stamp = 本次运行首次打开的时间（本地时间，秒级）
   const std::time_t now_t = std::time(nullptr);
   std::tm tm_buf{};
   localtime_r(&now_t, &tm_buf);
@@ -1033,7 +992,6 @@ void PathGeneratorNode::ensureRecordFiles()
       return;
     }
   }
-  // Never truncate previous CSV files, including a planner restarted in this run.
   std::error_code error;
   const bool planned_exists = std::filesystem::exists(path / record_planned_file_, error);
   if (!error) {
@@ -1237,8 +1195,6 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath(
   const Anchor stop = to_map(0.0, 2.0*radius, M_PI);
   appendSegment(lane, rows, skidpad_entry_, turn_start, speed, speed, "u_outbound", 0);
 
-  // 左转半圆：圆心 (length, radius)，从 -pi/2 逆时针至 +pi/2。
-  // 弧长间距不超过 1 m；各段省略重复接点，切线方向连续。
   const int arc_segments = std::max(8, static_cast<int>(std::ceil(M_PI*radius)));
   for (int i = 1; i <= arc_segments; ++i) {
     const double angle = -M_PI_2 + M_PI*i/arc_segments;
@@ -1269,7 +1225,6 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
   autoware_msgs::msg::Lane lane;
   rows.clear();
 
-  // 赛道固定在 map 中，不随车辆位姿重建。crossing 为八字几何锚点。
   const double c = std::cos(skidpad_crossing_.yaw);
   const double s = std::sin(skidpad_crossing_.yaw);
   const auto to_map = [this, c, s](double local_x, double local_y, double local_yaw,
@@ -1296,11 +1251,9 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
   const int circle_points = std::max(8, skidpad_points_);
   const double d_theta = 2.0 * M_PI / circle_points;
 
-  // 发车段：从发车坐标直行到交叉点（避免控制器从发车点抄近路切到圆上）
   appendSegment(lane, rows, skidpad_entry_, skidpad_crossing_,
     skidpad_velocity_, skidpad_velocity_, "entry", 0);
 
-  // 前两圈右圆（第2圈计时）；i 从 1 起，交叉点已由发车段给出
   for (int lap = 0; lap < 2; ++lap) {
     for (int i = 1; i <= circle_points; ++i) {
       const double theta = M_PI_2 - i * d_theta;  // 顺时针，起点为交叉点
@@ -1311,7 +1264,6 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
     }
   }
 
-  // 后两圈左圆（第4圈计时）；逆时针行驶保持 +x 出交叉点方向
   for (int lap = 0; lap < 2; ++lap) {
     for (int i = 1; i <= circle_points; ++i) {
       const double theta = -M_PI_2 + i * d_theta;  // 逆时针
@@ -1322,7 +1274,6 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
     }
   }
 
-  // 出口：交叉点 → 减速点（巡航）→ 停止点（匀减速到 0）
   appendSegment(lane, rows, skidpad_crossing_, skidpad_brake_,
     skidpad_velocity_, skidpad_velocity_, "exit", 0, true);
   appendSegment(lane, rows, skidpad_brake_, skidpad_stop_,
@@ -1347,7 +1298,6 @@ void PathGeneratorNode::appendSegment(
     return;
   }
 
-  // 朝向以线段方向为准；与配置锚点 yaw 偏差过大时告警
   const double heading = std::atan2(dy, dx);
   const auto yaw_delta = [](double a, double b) {
       double d = a - b;
@@ -1368,7 +1318,6 @@ void PathGeneratorNode::appendSegment(
   const int segments = std::max(1, static_cast<int>(std::ceil(length / kSpacing)));
   for (int i = skip_first ? 1 : 0; i <= segments; ++i) {
     const double ratio = static_cast<double>(i) / segments;
-    // 匀减速剖面 v² = 2aΔs；v_start==v_end 时退化为匀速
     const double v_sq = v_start * v_start +
       (v_end * v_end - v_start * v_start) * ratio;
 
@@ -1444,7 +1393,6 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateAccelerationPath() const
   const Anchor & entry = acceleration_entry_;
   const Anchor & brake = acceleration_brake_;
   const Anchor & stop = acceleration_stop_;
-  // 发车 → 赛道终点（巡航），终点 → 停止（匀减速到 0）
   appendSegment(lane, rows, entry, brake,
     acceleration_velocity_, acceleration_velocity_, "run", 0);
   appendSegment(lane, rows, brake, stop,
@@ -1462,7 +1410,6 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateEbsTestPath() const
 {
   autoware_msgs::msg::Lane lane;
   std::vector<PlannedRow> rows;
-  // EBS（赛规 7.5）：发车 → 25m 测速点（巡航）→ 停止（匀减速到 0，≤10m）
   appendSegment(lane, rows, ebs_entry_, ebs_brake_,
     ebs_velocity_, ebs_velocity_, "run", 0);
   appendSegment(lane, rows, ebs_brake_, ebs_stop_,
@@ -1481,7 +1428,6 @@ void PathGeneratorNode::publishVisualization(
 {
   visualization_msgs::msg::MarkerArray arr;
 
-  // LINE_STRIP through all waypoints — ADD with same ns/id replaces in place
   visualization_msgs::msg::Marker line;
   line.header = lane.header;
   line.ns     = "planned_path";
@@ -1511,7 +1457,6 @@ void PathGeneratorNode::publishTrajectory()
 
   visualization_msgs::msg::MarkerArray arr;
 
-  // LINE_STRIP of driven positions — ADD with same ns/id replaces previous marker
   visualization_msgs::msg::Marker line;
   line.header.frame_id = "map";
   line.header.stamp    = now();

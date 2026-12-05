@@ -133,7 +133,6 @@ bool project(const Vector3 &point, const std::array<double, 12> &projection,
     return pixel.allFinite();
 }
 
-// Rectangular Hungarian assignment. One dummy column per LiDAR cone allows no match.
 std::vector<std::pair<int, int>> assign_matches(const std::vector<std::vector<double>> &cost) {
     const int rows = static_cast<int>(cost.size());
     if (!rows) return {};
@@ -244,8 +243,6 @@ std::vector<std::pair<int, int>> associate(const std::vector<Vector3> &points,
             if (rejected_cols[col]) cost[row][col] = kInfinity;
         }
     }
-    // Resolve isolated one-to-one edges directly. Any row/column with another
-    // feasible candidate remains in the conflict subset for Hungarian.
     std::vector<int> row_best(cost.size(), -1);
     std::vector<int> col_best(observations.size(), -1);
     std::vector<int> row_degree(cost.size(), 0);
@@ -593,8 +590,6 @@ public:
                     Clock::now() - last_cloud_received_ < std::chrono::milliseconds(100)) {
                     publish_debug_cones(*clouds_.back());
                 }
-                // A pending LiDAR scan may now have its closest image. Try it
-                // immediately instead of waiting for the 10 ms timer tick.
                 process();
             });
         lidar_sub_ = create_subscription<ConeArray>(lidar_topic, rclcpp::QoS(rclcpp::KeepLast(5)).reliable().durability_volatile(),

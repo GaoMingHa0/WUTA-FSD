@@ -86,8 +86,6 @@ def associate(lidar_camera, observations, projection, max_distance=0.8,
     for j in cols_bad:
         cost[:, j] = np.inf
 
-    # A mutual row/column minimum is an unambiguous one-to-one match. Resolve
-    # those directly and run Hungarian only on the remaining conflict subset.
     row_best = np.argmin(cost, axis=1)
     col_best = np.argmin(cost, axis=0)
     row_valid = np.any(np.isfinite(cost), axis=1)
@@ -112,7 +110,6 @@ def associate(lidar_camera, observations, projection, max_distance=0.8,
         active_cols = np.flatnonzero(np.any(np.isfinite(residual), axis=0))
         if len(active_rows) and len(active_cols):
             reduced = residual[np.ix_(active_rows, active_cols)]
-            # Dummy columns represent unmatched LiDAR cones.
             augmented = np.concatenate([np.where(np.isfinite(reduced), reduced, 1e6),
                                         np.full((len(active_rows), len(active_rows)), 10.0)], axis=1)
             rows, cols = linear_sum_assignment(augmented)
@@ -166,7 +163,6 @@ def guided_cluster(points_lidar, lidar_to_camera, projection, bbox, camera_point
     if len(selected) < min_cluster_size:
         return None
 
-    # Voxel centroids preserve geometry better than taking an arbitrary point.
     keys = np.floor(selected / voxel_size).astype(np.int64)
     _, inverse = np.unique(keys, axis=0, return_inverse=True)
     counts = np.bincount(inverse)

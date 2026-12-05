@@ -12,7 +12,6 @@ except ImportError:
     ort = None
 
 
-# Match the deployed model metadata and wuta_msgs/Cone exactly.
 COLOR_NAMES = ('red', 'yellow', 'blue', 'orange', 'unknown')
 COLOR_UNKNOWN = 4
 
@@ -72,8 +71,6 @@ def checkpoint_input_size(value, stride):
     stride = int(stride)
     if stride <= 0:
         raise ValueError('PT model stride must be positive')
-    # A rectangular training height such as 760 is not divisible by the YOLO
-    # stride of 32. Pad it to 768 to prevent feature-map shape mismatch.
     return tuple((number + stride - 1) // stride * stride for number in size)
 
 
@@ -97,13 +94,10 @@ def decode(output, scale, padding, image_shape, class_count, confidence=0.5, iou
     boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, height)
     valid = np.all(boxes[:, 2:] > boxes[:, :2], axis=1)
     rows, scores, classes, boxes = rows[valid], scores[valid], classes[valid], boxes[valid]
-    # Class-agnostic suppression: one physical cone must not vote two colors.
     xywh = np.column_stack((boxes[:, :2], boxes[:, 2:] - boxes[:, :2]))
     indices = np.asarray(cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), confidence, iou)).reshape(-1)
     detections = []
     for index in indices:
-        # Independent class scores are evidence, not calibrated probabilities.
-        # Retain unassigned confidence as UNKNOWN rather than making weak scores certain.
         probabilities = np.zeros(len(COLOR_NAMES))
         evidence = np.clip(rows[index, 4:], 0, 1)
         evidence /= max(1.0, evidence.sum())
@@ -149,7 +143,6 @@ class YoloModel:
                  profile_prefix=None, input_size=None):
         providers = execution_providers(device, gpu_device_id)
         if device == 'cuda' and hasattr(ort, 'preload_dlls'):
-            # Preload in this process only; do not change the ZED driver's library environment.
             cuda_lib = Path('/usr/local/cuda-12.8/targets/x86_64-linux/lib')
             ort.preload_dlls(cuda=True, cudnn=False,
                             directory=str(cuda_lib) if cuda_lib.is_dir() else None)
@@ -197,7 +190,6 @@ class PtYoloModel:
                  profile_prefix=None, input_size=None):
         if device not in ('cuda', 'cpu') or gpu_device_id < 0:
             raise ValueError('device must be cuda/cpu and gpu_device_id must be nonnegative')
-        # Scope the compatible Python packages to the inference process, not the ZED driver.
         packages = os.environ.get('YOLO_PYTHON_PACKAGES',
             '/home/wuta/miniconda3/envs/tensorrt/lib/python3.10/site-packages')
         if Path(packages).is_dir() and packages not in sys.path:
@@ -218,11 +210,6 @@ class PtYoloModel:
         self.names = loaded.names
         self.class_count = validate_class_names(self.names)
         checkpoint_size = self.model.args.get('imgsz')
-        # Existing best.pt records the scalar training value 1280, but the
-        # deployed model was validated at 640x640 and performs poorly when that
-        # scalar is applied here. A rectangular value explicitly describes the
-        # camera-shaped input used by the new weights; otherwise retain the
-        # established deployment size.
         self.size = (checkpoint_input_size(input_size, self.model.stride.max().item())
                      if input_size is not None else
                      checkpoint_input_size(checkpoint_size, self.model.stride.max().item())
@@ -287,9 +274,6 @@ class EngineYoloModel:
 
     def raw_output(self, image):
         canvas, scale, padding = _letterbox_canvas(image, self.size)
-        # Transfer compact uint8 pixels and normalize on the GPU. TensorRT
-        # consumes the binding pointer as dense BCHW memory and does not honor
-        # PyTorch strides, so materialize RGB BCHW before the device transfer.
         tensor = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)[None])
         tensor = self.torch.from_numpy(tensor).to(self.torch_device)
         tensor = tensor.half() if self.model.fp16 else tensor.float()

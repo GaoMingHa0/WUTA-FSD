@@ -25,7 +25,6 @@ public:
   explicit ControllerNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
 
 private:
-  // 单个赛项的横向（Pure Pursuit）+ 纵向（PID）+ 终点调参
   struct MissionConfig
   {
     PurePursuit::Config pp;
@@ -50,7 +49,6 @@ private:
   void controlLoop();
   void runInspection();
   void runBrakeBench();
-  // Signed opening: positive drive, negative brake. Target 3 is VCU pre-drive only.
   void publishBenchCommand(double throttle_brake = 0.0, uint8_t target = 0);
   void finishInspection();
   bool isSamePath(const std::vector<autoware_msgs::msg::Waypoint> & candidate) const;
@@ -61,33 +59,27 @@ private:
                           double cmd_angle, double cmd_vel, double cmd_thr,
                           const char * tag);
 
-  // 参数加载与赛项切换
   void loadMissionConfig();
   void applyMissionConfig(uint8_t mission_mode);
   const MissionConfig & configFor(uint8_t mission_mode) const;
 
-  // 控制状态复位
   void resetSpeedPid();
   void resetControlPipeline();
 
-  // 速度 PID（目标速度 → 油门/刹车开度）
   double computeSpeedPid(double target_speed);
   double computeThrottleBrake(double target_speed);
 
   void publishVisualization(double target_x, double target_y);
 
-  // 算法对象
   std::unique_ptr<PurePursuit>  pure_pursuit_;
   std::unique_ptr<TwistFilter>  twist_filter_;
 
-  // 各赛项独立调参
   MissionConfig accel_cfg_;
   MissionConfig ebs_cfg_;
   MissionConfig skidpad_cfg_;
   MissionConfig trackdrive_cfg_;
   double skidpad_lookahead_{2.5};  // 八字固定前视 m
 
-  // 高速循迹曲率自适应前视
   bool   trackdrive_dynamic_lookahead_{true};
   double trackdrive_lookahead_{5.0};
   double trackdrive_min_lookahead_{3.0};
@@ -101,7 +93,6 @@ private:
   rclcpp::Time last_trackdrive_lookahead_time_;
   double trackdrive_target_loss_hold_time_{0.5};
 
-  // 状态
   VehicleState vehicle_state_;
   std::vector<autoware_msgs::msg::Waypoint> waypoints_;
   bool pose_ready_{false};
@@ -142,7 +133,6 @@ private:
   rclcpp::Time last_valid_trackdrive_cmd_time_;
   bool last_valid_trackdrive_cmd_ready_{false};
 
-  // 车检参数与状态
   double inspection_throttle_{0.05};   // 车检恒定纵向开度[0,1]
   double inspection_steer_amp_{6.0};     // deg，前轮正弦转向幅值
   double inspection_steer_period_{9.0};  // s，正弦转向周期
@@ -151,7 +141,6 @@ private:
   rclcpp::Time inspection_start_time_;
   bool inspection_done_published_{false};
 
-  // 速度 PID（当前赛项生效的增益）
   bool speed_feedback_available_{false};
   rclcpp::Time last_speed_feedback_time_;
   double pid_speed_kp_{1.0};
@@ -166,19 +155,16 @@ private:
   double pid_prev_err_{0.0};
   rclcpp::Time pid_last_time_;
 
-  // Subscribers
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr vel_sub_;
   rclcpp::Subscription<autoware_msgs::msg::Lane>::SharedPtr waypoints_sub_;
   rclcpp::Subscription<wuta_msgs::msg::MissionState>::SharedPtr mission_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_sub_;
 
-  // Publishers
   rclcpp::Publisher<autoware_msgs::msg::Command>::SharedPtr cmd_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr mission_complete_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr target_viz_pub_;
 
-  // Control loop timer
   rclcpp::TimerBase::SharedPtr control_timer_;
 };
 

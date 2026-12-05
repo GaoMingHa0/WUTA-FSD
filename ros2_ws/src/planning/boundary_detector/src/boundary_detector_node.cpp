@@ -127,7 +127,6 @@ BoundaryDetectorNode::BoundaryDetectorNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("invalid acceleration fit limits");
   }
 
-  // Subscribers
   cone_map_sub_ = create_subscription<wuta_msgs::msg::ConeMap>(
     "/mapping/cone_map", 10,
     std::bind(&BoundaryDetectorNode::onConeMap, this, std::placeholders::_1));
@@ -140,7 +139,6 @@ BoundaryDetectorNode::BoundaryDetectorNode(const rclcpp::NodeOptions & options)
     "/system/mission_state", 10,
     std::bind(&BoundaryDetectorNode::onMissionState, this, std::placeholders::_1));
 
-  // Publishers
   centerline_pub_ = create_publisher<autoware_msgs::msg::Lane>("/planning/centerline", 10);
   marker_pub_     = create_publisher<visualization_msgs::msg::MarkerArray>(
     "/planning/centerline_viz", 10);
@@ -180,7 +178,6 @@ void BoundaryDetectorNode::onMissionState(const wuta_msgs::msg::MissionState::Sh
     acceleration_streak_ >= acceleration_stable_frames_ &&
     (system_state_ == State::EXPLORE || system_state_ == State::MAPPING_DONE ||
     system_state_ == State::RACE)) {
-    // Freeze the same accepted direction already delivered to path_generator before GO.
     acceleration_frozen_ = true;
   }
 }
@@ -302,7 +299,6 @@ void BoundaryDetectorNode::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr ms
     processAccelerationMap(*msg);
     return;
   }
-  // Trackdrive retains its local/global centerline algorithms.
   if (mission_mode_ != wuta_msgs::msg::MissionState::MISSION_TRACKDRIVE) return;
 
   if (msg->is_closed) {
@@ -360,7 +356,6 @@ void BoundaryDetectorNode::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr ms
     }
   }
 
-  // Fall back to Delaunay when color-separated cone pairs are not available.
   auto points = coneMapToPoints(*msg);
   if (lane.waypoints.size() < 3 && points.size() < 4) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -411,7 +406,6 @@ std::vector<Point2d> BoundaryDetectorNode::coneMapToPoints(
 {
   std::vector<Point2d> points;
 
-  // Extract cones within lookahead range of current pose
   const double vx = current_pose_.pose.position.x;
   const double vy = current_pose_.pose.position.y;
 
@@ -437,16 +431,13 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeCenterline(
 {
   autoware_msgs::msg::Lane lane;
 
-  // Set vehicle position as search start
   Point2d vehicle_pos(
     current_pose_.pose.position.x,
     current_pose_.pose.position.y);
 
-  // Rebuild the local Delaunay graph as the visible cone map changes.
   path_search_.Clear();
   path_search_.SetPoints(points);
 
-  // Compute vehicle heading as former direction
   const double yaw = yawFromPose(current_pose_);
   path_search_.SetFormer(Vect(std::cos(yaw), std::sin(yaw)));
 
@@ -465,7 +456,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeCenterline(
     return lane;
   }
 
-  // Get best path through Delaunay midpoints
   auto midps = path_search_.GetBestMidps();
   midps = orientAndFilterForwardMidpoints(midps, current_pose_, yaw);
   if (midps.size() < 2) {
@@ -475,7 +465,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeCenterline(
   }
   last_midps_ = midps;
 
-  // Convert midpoints to autoware Lane waypoints
   for (const auto & mp : midps) {
     autoware_msgs::msg::Waypoint wp;
     wp.pose.pose.position.x = mp->mid.x;
@@ -779,8 +768,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
       }
     };
 
-  // Pair in both directions. The two nearest-neighbour sets fill staggered
-  // cone layouts without assuming that the color arrays are already ordered.
   std::vector<Candidate> colored_raw_candidates;
   colored_raw_candidates.reserve(map.red_cones.size() + map.blue_cones.size());
   append_nearest_pairs(
@@ -1106,8 +1093,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
     ordered_points.push_back(point);
   }
 
-  // One circular smoothing pass removes alternating nearest-neighbour
-  // midpoints while preserving the closed topology and measured center.
   std::vector<geometry_msgs::msg::Point> smoothed_points = ordered_points;
   for (std::size_t i = 0; i < ordered_points.size(); ++i) {
     const auto & previous = ordered_points[
@@ -1235,10 +1220,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
 
       const double center_lateral = lateralProjection(current_pose_, yaw, center);
 
-      // Red is the left boundary and blue is the right boundary. Their
-      // cross-track vector gives a local tangent without using any simulator
-      // reference line. Choose the tangent direction closest to the car's
-      // current heading.
       const double left_x = (red.position.x - blue.position.x) / width;
       const double left_y = (red.position.y - blue.position.y) / width;
       double tangent_x = left_y;
@@ -1296,10 +1277,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
     return lane;
   }
 
-  // Order local center points as a continuous path. A pure forward-projection
-  // sort can jump to a nearby but different branch on tight autocross layouts.
-  // This greedy chain still uses only the online cone map, but prefers smooth
-  // motion from the vehicle pose through locally consistent cone pairs.
   std::vector<Candidate> ordered_candidates;
   ordered_candidates.reserve(unique_candidates.size());
   std::vector<bool> used(unique_candidates.size(), false);
@@ -1403,7 +1380,6 @@ void BoundaryDetectorNode::publishVisualization(const autoware_msgs::msg::Lane &
   del.action = visualization_msgs::msg::Marker::DELETEALL;
   arr.markers.push_back(del);
 
-  // Line strip through centerline
   visualization_msgs::msg::Marker line;
   line.header.frame_id = "map";
   line.header.stamp    = now();

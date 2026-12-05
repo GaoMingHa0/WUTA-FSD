@@ -43,7 +43,6 @@ void MapSaver::onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg)
 {
   using State = wuta_msgs::msg::MissionState;
 
-  // Trigger save when exploration is done
   if (msg->state == State::MAPPING_DONE && !map_saved_) {
     RCLCPP_INFO(get_logger(), "MAPPING_DONE received. Saving map...");
     saveMap();
@@ -52,7 +51,6 @@ void MapSaver::onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg)
 
 void MapSaver::onPointCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
 {
-  // Only accumulate during EXPLORE (before map_saved)
   if (map_saved_) return;
 
   const double cx = latest_odom_.pose.pose.position.x;
@@ -60,7 +58,6 @@ void MapSaver::onPointCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   const double dx = cx - last_accumulate_x_;
   const double dy = cy - last_accumulate_y_;
 
-  // Only add cloud if vehicle has moved far enough (avoid redundant overlap)
   if (std::sqrt(dx * dx + dy * dy) < accumulate_dist_ && accumulated_map_->size() > 0) {
     return;
   }
@@ -75,12 +72,9 @@ void MapSaver::accumulateCloud(const sensor_msgs::msg::PointCloud2::SharedPtr ms
   PointCloud::Ptr cloud(new PointCloud);
   pcl::fromROSMsg(*msg, *cloud);
 
-  // TODO: transform cloud from sensor frame to map frame using TF2
-  // For now, assumes cloud is already in map frame (requires KISS-ICP TF)
 
   *accumulated_map_ += *cloud;
 
-  // Periodic downsampling to keep memory bounded
   if (accumulated_map_->size() > 500000) {
     pcl::VoxelGrid<pcl::PointXYZ> vg;
     vg.setInputCloud(accumulated_map_);
@@ -100,7 +94,6 @@ void MapSaver::saveMap()
     return;
   }
 
-  // Final downsampling
   pcl::VoxelGrid<pcl::PointXYZ> vg;
   vg.setInputCloud(accumulated_map_);
   vg.setLeafSize(voxel_size_, voxel_size_, voxel_size_);

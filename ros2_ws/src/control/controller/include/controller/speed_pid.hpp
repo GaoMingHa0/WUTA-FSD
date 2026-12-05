@@ -13,7 +13,6 @@ struct SpeedPidConfig
   double max_brake;
 };
 
-// 正负开度分别限幅；积分防饱和使用实际驱动/制动边界。
 inline double speedPidEffort(double error, double dt, double previous_error,
   const SpeedPidConfig & config, double & integral)
 {

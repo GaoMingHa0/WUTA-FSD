@@ -4,7 +4,6 @@
 namespace controller
 {
 
-// 控制指令安全滤波：速度平滑 + 转向限幅与限速。
 class TwistFilter
 {
 public:

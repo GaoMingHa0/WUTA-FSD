@@ -1,4 +1,3 @@
-// Exercise real callbacks and receive decoding with an in-memory CAN device.
 #include "can_interface/can_interface.hpp"
 #include <cstdlib>
 #include <deque>

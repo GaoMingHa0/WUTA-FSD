@@ -16,7 +16,6 @@ struct ControlCommand
   bool   valid{false};
 };
 
-// Pure Pursuit 横向控制：按前视距离选目标点，算前轮转角。
 class PurePursuit
 {
 public:
@@ -33,7 +32,6 @@ public:
 
   PurePursuit(const VehicleParams & params, const Config & cfg);
 
-  // 切换赛项时更新参数
   void setConfig(const Config & cfg) { cfg_ = cfg; }
 
   ControlCommand compute(const VehicleState & state,
@@ -55,11 +53,9 @@ private:
     const std::vector<autoware_msgs::msg::Waypoint> & waypoints,
     double course) const;
 
-  // 目标点相对车体的横向偏移（左正）
   static double lateralOffset(double target_x, double target_y,
                                double car_x, double car_y, double course_angle);
 
-  // 目标点相对车体的前向偏移（前方为正）
   static double longitudinalOffset(double target_x, double target_y,
                                    double car_x, double car_y, double course_angle);
 

@@ -20,7 +20,6 @@ struct VehicleState
   double vy{0.0};         // m/s，车体横向速度
 };
 
-// 速度航向角：低速用 yaw，高速叠加侧偏角 atan2(vy, vx)
 inline double velocityCourse(const VehicleState & state, double speed_threshold)
 {
   const double speed = std::hypot(state.vx, state.vy);

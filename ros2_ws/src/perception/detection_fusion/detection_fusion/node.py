@@ -89,7 +89,6 @@ class DetectionFusion(Node):
 
     def on_lidar(self, msg):
         ns = stamp_ns(msg.header.stamp)
-        # Duplicate/out-of-order scans cannot add extra map hits.
         if not msg.header.frame_id or ns <= self.last_lidar_stamp:
             return
         self.last_lidar_stamp = ns
@@ -121,7 +120,6 @@ class DetectionFusion(Node):
             if camera is not None and self.info is not None:
                 if self.info.header.frame_id == camera.header.frame_id:
                     try:
-                        # LiDAR at tL -> camera at exposure tC, compensating ego motion.
                         matrix = self.matrix(camera.header.frame_id, camera.header.stamp,
                                              lidar.header.frame_id, lidar.header.stamp)
                         clouds = [c for c in self.clouds if c.header.frame_id == lidar.header.frame_id
@@ -129,7 +127,6 @@ class DetectionFusion(Node):
                         cloud = min(clouds, key=lambda c: abs(stamp_ns(c.header.stamp)-ns)) if clouds else None
                         self.emit(lidar, (camera, matrix, cloud), 'fused')
                         self.pending.popleft()
-                        # Each camera frame contributes semantic evidence at most once.
                         self.cameras = deque((c for c in self.cameras
                                               if stamp_ns(c.header.stamp) > stamp_ns(camera.header.stamp)),
                                              maxlen=self.cfg['max_queue'])
@@ -148,7 +145,6 @@ class DetectionFusion(Node):
     def emit(self, lidar, camera_data, reason):
         output = ConeArray()
         output.header = deepcopy(lidar.header)
-        # Raw source color is ignored; this path must not inherit geometric side guesses.
         for raw in lidar.cones:
             if np.all(np.isfinite([raw.position.x, raw.position.y, raw.position.z])):
                 cone = deepcopy(raw)

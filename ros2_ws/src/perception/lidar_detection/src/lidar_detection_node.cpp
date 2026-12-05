@@ -13,10 +13,8 @@ namespace lidar_detection
 LidarDetectionNode::LidarDetectionNode(const rclcpp::NodeOptions & options)
 : Node("lidar_detection_node", options)
 {
-  // --- Parameters ---
   const std::string detector_type = declare_parameter<std::string>("detector_type", "traditional");
 
-  // Traditional detector config from parameters
   TraditionalDetectorConfig cfg;
   cfg.ground_z_threshold      = declare_parameter("ground_z_threshold",      cfg.ground_z_threshold);
   cfg.ransac_distance_threshold = declare_parameter("ransac_distance_threshold", cfg.ransac_distance_threshold);
@@ -42,7 +40,6 @@ LidarDetectionNode::LidarDetectionNode(const rclcpp::NodeOptions & options)
   cfg.min_cone_height         = declare_parameter("min_cone_height",          cfg.min_cone_height);
   cfg.max_detection_range     = declare_parameter("max_detection_range",      cfg.max_detection_range);
 
-  // --- Detector factory ---
   if (detector_type == "traditional") {
     detector_ = std::make_unique<TraditionalDetector>(cfg);
     RCLCPP_INFO(get_logger(), "Using traditional PCL detector");
@@ -55,7 +52,6 @@ LidarDetectionNode::LidarDetectionNode(const rclcpp::NodeOptions & options)
     throw std::runtime_error("Unknown detector_type: " + detector_type);
   }
 
-  // --- Topics ---
   const std::string input_topic  = declare_parameter<std::string>("input_topic",  "/hesai/pandar");
   const std::string output_topic = declare_parameter<std::string>("output_topic", "/perception/lidar/cones");
   visualization_tf_timeout_sec_ = declare_parameter(
@@ -64,8 +60,6 @@ LidarDetectionNode::LidarDetectionNode(const rclcpp::NodeOptions & options)
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
-  // Reliable delivery avoids observed Best Effort losses for large M1 clouds.
-  // Keep only the newest waiting scan to bound backlog if detection slows down.
   auto pointcloud_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().durability_volatile();
   pointcloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
     input_topic, pointcloud_qos,
@@ -102,9 +96,6 @@ void LidarDetectionNode::onPointCloud(const sensor_msgs::msg::PointCloud2::Share
   cone_pub_->publish(cones);
 
   if (marker_pub_->get_subscription_count() > 0) {
-    // Convert the visualization to map at the acquisition time.  This keeps
-    // RViz independent of the TF buffer's historical lookup and avoids both
-    // TF_ERROR and the spatial bias caused by applying latest TF to old data.
     wuta_msgs::msg::ConeArray cones_in_map;
     if (transformConesForVisualization(cones, cones_in_map)) {
       publishVisualization(cones_in_map, cones_in_map.header);
@@ -147,7 +138,6 @@ void LidarDetectionNode::publishVisualization(
 {
   visualization_msgs::msg::MarkerArray marker_array;
 
-  // Delete old markers
   visualization_msgs::msg::Marker delete_marker;
   delete_marker.header = header;
   delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;

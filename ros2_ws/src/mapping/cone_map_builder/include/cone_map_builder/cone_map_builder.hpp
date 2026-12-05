@@ -36,8 +36,6 @@ struct TrackedCone
   bool has_semantic_color{false};
   double closest_fallback_distance{std::numeric_limits<double>::infinity()};
   uint8_t closest_fallback_color{wuta_msgs::msg::Cone::COLOR_UNKNOWN};
-  // IDs of close tracks detected in the same ConeArray.  Such a pair is a
-  // real pair of cones, not two map hypotheses for one physical cone.
   std::unordered_set<uint64_t> coobserved_track_ids;
 };
 
@@ -53,12 +51,10 @@ public:
   explicit ConeMapBuilder(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
 
 private:
-  // Callbacks
   void onCones(const wuta_msgs::msg::ConeArray::SharedPtr msg);
   void onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
   void onLapCount(const std_msgs::msg::UInt32::SharedPtr msg);
 
-  // Core logic
   bool integrateDetections(const wuta_msgs::msg::ConeArray & cones_in_sensor_frame);
   void processPendingDetections();
   uint8_t classifyConeObservation(const wuta_msgs::msg::Cone & cone) const;
@@ -77,7 +73,6 @@ private:
   void publishVisualization();
   void saveMapToYaml() const;
 
-  // Map state
   std::vector<TrackedCone> cone_map_;
   geometry_msgs::msg::PoseStamped current_pose_;
   geometry_msgs::msg::PoseStamped start_pose_;
@@ -98,7 +93,6 @@ private:
   size_t online_consolidated_count_{0};
   uint64_t next_track_id_{1};
 
-  // Parameters
   double merge_distance_{0.5};         // m — cones closer than this are merged
   double consolidation_distance_{1.0}; // m — converged duplicate-track cleanup radius
   int min_hit_count_{3};               // Minimum detections before cone is added to published map
@@ -128,24 +122,19 @@ private:
   std::string map_save_path_{"/tmp/cone_map.yaml"};
   std::deque<PendingDetection> pending_detections_;
 
-  // TF2
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 
-  // Publishers
   rclcpp::Publisher<wuta_msgs::msg::ConeMap>::SharedPtr map_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
 
-  // Subscribers
   rclcpp::Subscription<wuta_msgs::msg::ConeArray>::SharedPtr cones_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr lap_count_sub_;
 
-  // Callback groups (separate so pose is never blocked by cone processing)
   rclcpp::CallbackGroup::SharedPtr pose_cbg_;
   rclcpp::CallbackGroup::SharedPtr cones_cbg_;
 
-  // Publish timer
   rclcpp::TimerBase::SharedPtr publish_timer_;
   rclcpp::TimerBase::SharedPtr tf_retry_timer_;
 };

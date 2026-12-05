@@ -35,7 +35,6 @@ inline LinePoint centroid(const std::vector<LinePoint> & points)
   return c;
 }
 
-// Deterministic two-point RANSAC. Inputs are bounded, deduplicated map cones.
 inline std::vector<LinePoint> accelerationInliers(
   const std::vector<LinePoint> & points, double heading,
   const AccelerationLineConfig & cfg)
@@ -81,7 +80,6 @@ inline double scatterYaw(const std::vector<LinePoint> & points, double heading)
   return yaw;
 }
 
-// Joint orthogonal least squares with a shared tangent and separate offsets.
 inline AccelerationLines fitAccelerationLines(
   const std::vector<LinePoint> & red, const std::vector<LinePoint> & blue,
   double heading, const AccelerationLineConfig & cfg)

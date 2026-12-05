@@ -68,11 +68,9 @@ wuta_msgs::msg::ConeArray TraditionalDetector::detect(const PointCloud::ConstPtr
   const auto c1 = Clock::now();
   last_timings_.cluster_ms = elapsed(c0, c1);
 
-  // 5. Cone shape filter → centroid extraction
   for (const auto & cluster : clusters) {
     if (!isConeShape(cluster)) continue;
 
-    // Compute centroid
     float cx = 0, cy = 0, cz = 0;
     for (const auto & pt : cluster->points) {
       cx += pt.x;
@@ -101,7 +99,6 @@ PointCloud::Ptr TraditionalDetector::removeGround(const PointCloud::ConstPtr & c
   PointCloud::Ptr result(new PointCloud);
 
   if (!cfg_.use_ransac) {
-    // Simple height threshold
     pcl::PassThrough<pcl::PointXYZ> pass;
     pass.setInputCloud(cloud);
     pass.setFilterFieldName("z");
@@ -110,12 +107,8 @@ PointCloud::Ptr TraditionalDetector::removeGround(const PointCloud::ConstPtr & c
     return result;
   }
 
-  // RANSAC plane segmentation
   pcl::SACSegmentation<pcl::PointXYZ> seg;
   seg.setOptimizeCoefficients(true);
-  // An unconstrained plane frequently selects walls, doors, or vehicle panels
-  // in indoor M1 scans. Only a plane whose normal follows the calibrated lidar
-  // Z axis can be ground.
   seg.setModelType(pcl::SACMODEL_PERPENDICULAR_PLANE);
   seg.setAxis(Eigen::Vector3f::UnitZ());
   seg.setEpsAngle(cfg_.ground_max_tilt_deg * 3.14159265358979323846 / 180.0);
@@ -130,7 +123,6 @@ PointCloud::Ptr TraditionalDetector::removeGround(const PointCloud::ConstPtr & c
   seg.segment(*inliers, *coefficients);
 
   if (inliers->indices.empty()) {
-    // RANSAC failed, fall back to height threshold
     pcl::PassThrough<pcl::PointXYZ> pass;
     pass.setInputCloud(cloud);
     pass.setFilterFieldName("z");
@@ -139,7 +131,6 @@ PointCloud::Ptr TraditionalDetector::removeGround(const PointCloud::ConstPtr & c
     return result;
   }
 
-  // Extract non-ground points
   pcl::ExtractIndices<pcl::PointXYZ> extractor;
   extractor.setInputCloud(cloud);
   extractor.setIndices(inliers);

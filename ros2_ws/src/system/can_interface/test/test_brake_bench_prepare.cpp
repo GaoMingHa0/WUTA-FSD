@@ -1,4 +1,3 @@
-// Test real receive decoding/ROS GO ordering, with an in-memory SocketCAN substitute.
 #include "can_interface/can_interface.hpp"
 #include <cstdlib>
 #include <deque>

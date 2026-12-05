@@ -99,9 +99,6 @@ class YoloNode(Node):
                     image_msg.is_bigendian = 0
                     image_msg.step = image_msg.width * 3
                     data_started = time.monotonic()
-                    # The ROS 2 generated setter validates every byte in a
-                    # plain bytes object in Python. array('B') takes its fast
-                    # path and preserves the exact BGR byte sequence.
                     image_msg.data = array('B', annotated.tobytes())
                     image_data_ms = (time.monotonic() - data_started) * 1000
                     annotation_ms = (time.monotonic() - annotation_started) * 1000

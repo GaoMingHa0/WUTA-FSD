@@ -1,4 +1,3 @@
-// Validate the RES GO interlock: 0x211 Byte1 7->8 plus wait time, otherwise GO is dropped.
 #include "can_interface/can_interface.hpp"
 #include <cstdlib>
 #include <deque>
@@ -62,28 +61,23 @@ int main(int argc, char ** argv)
     if (!ok) {std::cerr << "FAIL: " << what << " (go_count=" << go_count << ")\n"; ++failures;}
   };
 
-  // 1. No 0x211 at all -> GO dropped.
   press_go();
   check(go_count == 0, "GO accepted without 0x211");
 
-  // 2. 7->8 seen but wait not elapsed -> GO dropped.
   push(0x211, 7); spin(40);
   push(0x211, 8); spin(80);
   press_go();
   check(go_count == 0, "GO accepted before 5s window");
 
-  // 3. After the wait elapses -> GO accepted once.
   spin(300);
   push(0x211, 8); spin(20);  // refresh freshness
   press_go();
   check(go_count == 1, "GO not accepted after self-check window");
 
-  // 4. Leaving state 8 closes the gate again.
   push(0x211, 7); spin(40);
   press_go();
   check(go_count == 1, "GO accepted after leaving state 8");
 
-  // 5. A new 7->8 window reopens the gate.
   push(0x211, 8); spin(40);
   push(0x211, 8);
   spin(320);
@@ -91,12 +85,10 @@ int main(int argc, char ** argv)
   press_go();
   check(go_count == 2, "GO not accepted after second self-check window");
 
-  // 6. Stale 0x211 (no frames for > stale_sec) closes the gate.
   spin(1200);
   press_go();
   check(go_count == 2, "GO accepted with stale VCU state");
 
-  // 7. Explicitly disabled gate restores the old behaviour.
   executor.remove_node(device); device.reset();
   auto bypass = std::make_shared<can_interface::CANInterfaceNode>(rclcpp::NodeOptions().parameter_overrides({
     rclcpp::Parameter("receive_only", true),

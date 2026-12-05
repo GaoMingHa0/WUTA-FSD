@@ -7,7 +7,6 @@ from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
-    # Launch arguments
     pointcloud_topic_arg = DeclareLaunchArgument(
         'pointcloud_topic',
         default_value='/hesai/pandar',
@@ -35,7 +34,6 @@ def generate_launch_description():
         FindPackageShare('localization_manager'), 'config', 'localization_manager.yaml'
     ])
 
-    # KISS-ICP node (from kiss-icp package)
     kiss_icp_node = Node(
         package='kiss_icp',
         executable='kiss_icp_node',
@@ -47,8 +45,6 @@ def generate_launch_description():
         output='screen',
     )
 
-    # Keep KISS available through all turns, reject isolated scan-matching
-    # jumps, and derive velocity without exposing its drifting global pose.
     kiss_odom_sanitizer_node = Node(
         package='kiss_icp_wrapper',
         executable='kiss_odom_sanitizer_node',
@@ -57,7 +53,6 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('fuse_kiss_odometry')),
     )
 
-    # robot_localization EKF node
     ekf_node = Node(
         package='robot_localization',
         executable='ekf_node',
@@ -66,7 +61,6 @@ def generate_launch_description():
         output='screen',
     )
 
-    # Localization manager (mode switcher)
     localization_manager_node = Node(
         package='localization_manager',
         executable='localization_manager_node',

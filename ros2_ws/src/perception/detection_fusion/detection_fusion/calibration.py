@@ -22,5 +22,4 @@ def load_calibration(path):
         raise ValueError('Calibration must contain finite 3x3 rotation and 3-vector translation')
     if not np.allclose(rotation @ rotation.T, np.eye(3), atol=1e-5) or not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-5):
         raise ValueError('Calibration rotation must be orthonormal with determinant +1')
-    # TF parent camera, child lidar stores exactly p_camera = R p_lidar + t.
     return values['camera_frame'], values['lidar_frame'], translation, Rotation.from_matrix(rotation).as_quat()

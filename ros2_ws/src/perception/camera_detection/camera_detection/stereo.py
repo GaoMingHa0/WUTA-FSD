@@ -37,7 +37,6 @@ def estimate_position(depth, box, projection):
     spread = float(np.percentile(values, 90)-np.percentile(values, 10))
     if spread > max(0.3, z*0.08):
         return None
-    # Median pixel coordinates of valid samples, rather than a padded ROI centre.
     ys, xs = np.nonzero(valid)
     u, v = float(np.median(xs)+x0), float(np.median(ys)+y0)
     fx, fy, cx, cy = p[0, 0], p[1, 1], p[0, 2], p[1, 2]

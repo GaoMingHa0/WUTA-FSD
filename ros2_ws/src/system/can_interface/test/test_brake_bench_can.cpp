@@ -1,4 +1,3 @@
-// Real ROS/encoder/watchdog path with an in-memory device; never opens SocketCAN.
 #include "can_interface/can_interface.hpp"
 #include <iostream>
 #include <cstdlib>
@@ -160,7 +159,6 @@ int main(int argc, char ** argv) {
   check(exact_brake, "Direct brake must preserve all eight user-requested bytes");
   check(sent.back().data[2] == 0x7F && sent.back().data[3] == 0xFF, "Steering must be neutral");
 #else
-  // 即使外部误发初始化请求或选择target=2，也不得直发电机。
   std_msgs::msg::Bool request; request.data = true; initialize->publish(request);
   requested_target = 2; requested_throttle = -0.5;
   spin(200, true, true);
@@ -204,7 +202,6 @@ int main(int argc, char ** argv) {
   spin(100, true, true);
   check(longitudinal() == 32767, "RES emergency did not cancel pre-drive");
   executor.remove_node(device); device.reset();
-  // WUTA_DIRECT_BRAKE_PAUSED: check(last_torque() == 0, "CAN destructor did not clear motor torque");
   check(longitudinal() == 32767, "CAN destructor did not send neutral");
 #if 0  // WUTA_DIRECT_BRAKE_PAUSED: 历史直接阶段断言。
   for (size_t i = motor_stage_begin; i < sent.size(); ++i)

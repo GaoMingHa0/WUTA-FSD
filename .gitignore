@@ -74,3 +74,6 @@ ros2_ws/src/perception/calibration/camera_lidar.yaml
 # Local runtime state and generated install manifests
 .runtime/
 ros2_ws/symlink_install_manifest.txt
+
+# Trae
+.trae/

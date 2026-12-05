@@ -123,8 +123,6 @@ private:
     const bool ins_fresh = ins_ready_ &&
       std::abs((stamp - latest_ins_stamp_).seconds()) <= ins_timeout_sec_;
     if (accepted && ins_fresh) {
-      // Speed and yaw rate are frame-invariant and do not require callback
-      // timestamps from the two sensors to line up exactly.
       ins_speed_error = std::abs(step / dt - latest_ins_speed_);
       ins_yaw_rate_error = std::abs(dyaw / dt - latest_ins_yaw_rate_);
       accepted = ins_speed_error <= max_ins_speed_disagreement_ &&
