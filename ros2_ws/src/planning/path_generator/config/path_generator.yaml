@@ -39,6 +39,8 @@ path_generator_node:
         stop:  { x: 35.0, y: 0.0, yaw: 0.0 }    # m，停车点（赛规：制动距离 ≤10 m）
       speed:
         velocity: 12.0                # m/s，目标速度（赛规：25 m 处 ≥11.11 m/s）
+      path:
+        spacing: 1.0                   # m，路径点间距
 
     # ==================== 赛项：直线加速（ACCELERATION） ====================
     # 赛规：起点到终点直线 75 m；穿越终点线后须在出口车道内 100 m 内停车。
@@ -52,9 +54,11 @@ path_generator_node:
       anchor:
         entry: { x: 0.3,  y: 0.0, yaw: 0.0 }   # 发车点
         brake: { x: 75.0, y: 0.0, yaw: 0.0 }   # 刹车点
-        stop:  { x: 98.5, y: 0.0, yaw: 0.0 }   # 停车点
+        stop:  { x: 160.0, y: 0.0, yaw: 0.0 }   # 停车点
       speed:
-        velocity: 15.0               # m/s，加速目标速度
+        velocity: 25.0               # m/s，加速目标速度
+      path:
+        spacing: 0.6                  # m，路径点间距
 
     # ==================== 赛项：八字绕环（SKIDPAD） ====================
     # 赛规：两圆心距 18.25 m，内圆直径 15.25 m、外圆直径 21.25 m，赛道宽 3 m；
@@ -83,7 +87,9 @@ path_generator_node:
         brake: { x: 30.0,  y: 0.0, yaw: 0.0 }   # 出口减速点
         stop:  { x: 40.0,  y: 0.0, yaw: 0.0 }   # 出口停止点
       speed:
-        velocity: 6.0                 # m/s，绕环目标速度
+        velocity: 7.5                 # m/s，绕环目标速度
+      path:
+        spacing: 1.0                   # m，入口/出口直线段间距；圆弧仍由 geometry.points 控制
 
     # ==================== 赛项：高速循迹（TRACKDRIVE） ====================
     # 赛规：闭环赛道，单圈约 200~500 m，共 3 圈；直线段 ≤80 m、最小路宽 3 m。
@@ -91,13 +97,13 @@ path_generator_node:
       # ---------- 速度规划 ----------
       speed:
         explore:                      # 第1圈：探索/建图圈
-          max_velocity: 5.0          # m/s，目标速度上限（也是重采样默认速度）
+          max_velocity: 6.0          # m/s，目标速度上限（也是重采样默认速度）
           min_velocity: 3.0           # m/s，曲率限速下限
           lateral_accel_limit: 4.0    # m/s^2，曲率限速 a=κv²
         race:                         # 第2/3圈：比赛圈（冻结中心线确认后生效）
-          lap2_max_velocity: 6.0     # m/s，第2圈（lap_count≤1）
-          lap3_max_velocity: 6.0     # m/s，第3圈起（lap_count>1）
-          min_velocity: 2.0           # m/s，曲率限速下限（第2/3圈共用）
+          lap2_max_velocity: 7.0     # m/s，第2圈（lap_count≤1）
+          lap3_max_velocity: 9.0     # m/s，第3圈起（lap_count>1）
+          min_velocity: 3.0           # m/s，曲率限速下限（第2/3圈共用）
           lateral_accel_limit: 4.0    # m/s^2，曲率限速（第2/3圈共用）
         launch:                       # 起步限速：进入循迹后前段距离的速度上限
           velocity: 3.0               # m/s，起步阶段速度上限

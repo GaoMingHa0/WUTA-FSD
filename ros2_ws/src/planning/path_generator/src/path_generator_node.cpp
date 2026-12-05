@@ -103,6 +103,13 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
       return anchor;
     };
 
+  const auto read_spacing = [this](const std::string & name, double & spacing) {
+      spacing = declare_parameter(name, spacing);
+      if (!std::isfinite(spacing) || spacing <= 0.0) {
+        throw std::invalid_argument(name + " must be a positive finite value");
+      }
+    };
+
   skidpad_radius_ = declare_parameter("skidpad.geometry.radius", skidpad_radius_);
   skidpad_points_ = declare_parameter("skidpad.geometry.points", skidpad_points_);
   skidpad_crossing_ = read_anchor("skidpad.geometry.crossing");
@@ -110,6 +117,7 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   skidpad_brake_ = read_anchor("skidpad.anchor.brake");
   skidpad_stop_ = read_anchor("skidpad.anchor.stop");
   skidpad_velocity_ = declare_parameter("skidpad.speed.velocity", skidpad_velocity_);
+  read_spacing("skidpad.path.spacing", skidpad_path_spacing_);
 
   skidpad_u_turn_enabled_ = declare_parameter("skidpad.u_turn_test.enabled", skidpad_u_turn_enabled_);
   skidpad_u_turn_straight_ = declare_parameter("skidpad.u_turn_test.straight_distance", skidpad_u_turn_straight_);
@@ -161,6 +169,7 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   acceleration_stop_ = read_anchor("acceleration.anchor.stop");
   acceleration_velocity_ = declare_parameter(
     "acceleration.speed.velocity", acceleration_velocity_);
+  read_spacing("acceleration.path.spacing", acceleration_path_spacing_);
 
   acceleration_use_cone_direction_ = declare_parameter(
     "acceleration.use_cone_direction", acceleration_use_cone_direction_);
@@ -180,6 +189,7 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   ebs_brake_ = read_anchor("ebs.anchor.brake");
   ebs_stop_ = read_anchor("ebs.anchor.stop");
   ebs_velocity_ = declare_parameter("ebs.speed.velocity", ebs_velocity_);
+  read_spacing("ebs.path.spacing", ebs_path_spacing_);
 
   RCLCPP_INFO(
     get_logger(), "Map origin declared at (%.3f, %.3f, yaw=%.3f).",
@@ -1193,9 +1203,11 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath(
   const Anchor turn_end = to_map(length, 2.0*radius, M_PI);
   const Anchor brake = to_map(skidpad_u_turn_brake_distance_, 2.0*radius, M_PI);
   const Anchor stop = to_map(0.0, 2.0*radius, M_PI);
-  appendSegment(lane, rows, skidpad_entry_, turn_start, speed, speed, "u_outbound", 0);
+  appendSegment(lane, rows, skidpad_entry_, turn_start, speed, speed, "u_outbound", 0,
+    skidpad_path_spacing_);
 
-  const int arc_segments = std::max(8, static_cast<int>(std::ceil(M_PI*radius)));
+  const int arc_segments = std::max(8,
+    static_cast<int>(std::ceil(M_PI * radius / skidpad_path_spacing_)));
   for (int i = 1; i <= arc_segments; ++i) {
     const double angle = -M_PI_2 + M_PI*i/arc_segments;
     const Anchor point = i == arc_segments ? turn_end :
@@ -1210,8 +1222,10 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath(
     lane.waypoints.push_back(wp);
     rows.push_back({"u_left_turn", 0, point.x, point.y, point.yaw, speed});
   }
-  appendSegment(lane, rows, turn_end, brake, speed, speed, "u_return", 0, true);
-  appendSegment(lane, rows, brake, stop, speed, 0.0, "u_brake", 0, true);
+  appendSegment(lane, rows, turn_end, brake, speed, speed, "u_return", 0, true,
+    skidpad_path_spacing_);
+  appendSegment(lane, rows, brake, stop, speed, 0.0, "u_brake", 0, true,
+    skidpad_path_spacing_);
   RCLCPP_INFO(get_logger(),
     "Fixed left U-turn test: straight=%.2fm radius=%.2fm speed=%.2fm/s "
     "stop=(%.2f, %.2f), %zu waypoints", length, radius, speed,
@@ -1252,7 +1266,7 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
   const double d_theta = 2.0 * M_PI / circle_points;
 
   appendSegment(lane, rows, skidpad_entry_, skidpad_crossing_,
-    skidpad_velocity_, skidpad_velocity_, "entry", 0);
+    skidpad_velocity_, skidpad_velocity_, "entry", 0, skidpad_path_spacing_);
 
   for (int lap = 0; lap < 2; ++lap) {
     for (int i = 1; i <= circle_points; ++i) {
@@ -1275,9 +1289,9 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
   }
 
   appendSegment(lane, rows, skidpad_crossing_, skidpad_brake_,
-    skidpad_velocity_, skidpad_velocity_, "exit", 0, true);
+    skidpad_velocity_, skidpad_velocity_, "exit", 0, true, skidpad_path_spacing_);
   appendSegment(lane, rows, skidpad_brake_, skidpad_stop_,
-    skidpad_velocity_, 0.0, "exit", 0, true);
+    skidpad_velocity_, 0.0, "exit", 0, true, skidpad_path_spacing_);
 
   RCLCPP_INFO(get_logger(),
     "Fixed skidpad path generated: entry->crossing, right lap 1/2, left lap 3/4, "
@@ -1289,7 +1303,7 @@ void PathGeneratorNode::appendSegment(
   autoware_msgs::msg::Lane & lane, std::vector<PlannedRow> & rows,
   const Anchor & from, const Anchor & to,
   double v_start, double v_end, const std::string & phase, int lap,
-  bool skip_first) const
+  double spacing, bool skip_first) const
 {
   const double dx = to.x - from.x;
   const double dy = to.y - from.y;
@@ -1314,8 +1328,7 @@ void PathGeneratorNode::appendSegment(
       phase.c_str(), heading, from.yaw, to.yaw);
   }
 
-  constexpr double kSpacing = 1.0;  // m
-  const int segments = std::max(1, static_cast<int>(std::ceil(length / kSpacing)));
+  const int segments = std::max(1, static_cast<int>(std::ceil(length / spacing)));
   for (int i = skip_first ? 1 : 0; i <= segments; ++i) {
     const double ratio = static_cast<double>(i) / segments;
     const double v_sq = v_start * v_start +
@@ -1394,9 +1407,9 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateAccelerationPath() const
   const Anchor & brake = acceleration_brake_;
   const Anchor & stop = acceleration_stop_;
   appendSegment(lane, rows, entry, brake,
-    acceleration_velocity_, acceleration_velocity_, "run", 0);
+    acceleration_velocity_, acceleration_velocity_, "run", 0, acceleration_path_spacing_);
   appendSegment(lane, rows, brake, stop,
-    acceleration_velocity_, 0.0, "run", 0, true);
+    acceleration_velocity_, 0.0, "run", 0, true, acceleration_path_spacing_);
 
   RCLCPP_INFO(get_logger(),
     "Acceleration path generated in %s coordinates: "
@@ -1411,9 +1424,9 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateEbsTestPath() const
   autoware_msgs::msg::Lane lane;
   std::vector<PlannedRow> rows;
   appendSegment(lane, rows, ebs_entry_, ebs_brake_,
-    ebs_velocity_, ebs_velocity_, "run", 0);
+    ebs_velocity_, ebs_velocity_, "run", 0, ebs_path_spacing_);
   appendSegment(lane, rows, ebs_brake_, ebs_stop_,
-    ebs_velocity_, 0.0, "run", 0, true);
+    ebs_velocity_, 0.0, "run", 0, true, ebs_path_spacing_);
 
   RCLCPP_INFO(get_logger(),
     "Fixed EBS path generated: entry=(%.2f, %.2f) brake=(%.2f, %.2f) stop=(%.2f, %.2f) (%zu waypoints)",

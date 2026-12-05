@@ -56,7 +56,7 @@ private:
     autoware_msgs::msg::Lane & lane, std::vector<PlannedRow> & rows,
     const Anchor & from, const Anchor & to,
     double v_start, double v_end, const std::string & phase, int lap,
-    bool skip_first = false) const;
+    double spacing, bool skip_first = false) const;
   autoware_msgs::msg::Lane generateAccelerationPath() const;
   autoware_msgs::msg::Lane generateEbsTestPath() const;
   autoware_msgs::msg::Lane resampleTrackdriveLane(const autoware_msgs::msg::Lane & lane) const;
@@ -167,6 +167,7 @@ private:
   Anchor skidpad_entry_{0.0, 0.0, 0.0};   // 发车坐标
   Anchor skidpad_brake_{30.0, 0.0, 0.0};    // 出口减速点
   Anchor skidpad_stop_{40.0, 0.0, 0.0};     // 出口停止点
+  double skidpad_path_spacing_{1.0};        // m，直线段路径点间距
 
   bool skidpad_u_turn_enabled_{false};
   double skidpad_u_turn_straight_{15.0};
@@ -213,12 +214,14 @@ private:
   Anchor acceleration_brake_{75.0, 0.0, 0.0};   // 赛道终点 / 开始制动点
   Anchor acceleration_stop_{175.0, 0.0, 0.0};   // 停止坐标
   double acceleration_velocity_{15.0};          // m/s
+  double acceleration_path_spacing_{1.0};       // m，路径点间距
 
   std::string ebs_anchor_frame_{"start_pose"};
   Anchor ebs_entry_{0.3, 0.0, 0.0};             // 发车坐标
   Anchor ebs_brake_{25.0, 0.0, 0.0};            // 25m 测速/急停标记
   Anchor ebs_stop_{35.0, 0.0, 0.0};             // 停止坐标（制动段 ≤10m）
   double ebs_velocity_{12.0};                   // m/s, ≥40km/h(11.11)，留余量
+  double ebs_path_spacing_{1.0};                // m，路径点间距
 
   rclcpp::Subscription<wuta_msgs::msg::MissionState>::SharedPtr mission_sub_;
   rclcpp::Subscription<autoware_msgs::msg::Lane>::SharedPtr centerline_sub_;
