@@ -43,7 +43,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("Invalid control rate, steering rate or smoothing alpha");
   }
 
-  mpc_enabled_ = declare_parameter("mpc.enabled", true);
   mpc_config_.wheel_base = vp.wheel_base;
   mpc_config_.rear_length = declare_parameter("mpc.rear_length", 0.807);
   mpc_config_.horizon = declare_parameter("mpc.prediction.horizon", mpc_config_.horizon);
@@ -333,7 +332,7 @@ void ControllerNode::resetControlPipeline()
 
 void ControllerNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
-  if (mpc_enabled_ && (msg->header.frame_id!="map" ||
+  if ((msg->header.frame_id!="map" ||
       (now()-rclcpp::Time(msg->header.stamp)).seconds() < -0.05 ||
       (now()-rclcpp::Time(msg->header.stamp)).seconds() > pose_timeout_sec_)) {
     pose_ready_=false; return;
@@ -355,12 +354,12 @@ void ControllerNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg
     norm2 - 2.0 * (q.y * q.y + q.z * q.z));
 
   pose_ready_ = true;
-  last_pose_time_ = mpc_enabled_ ? rclcpp::Time(msg->header.stamp) : now();
+  last_pose_time_ = rclcpp::Time(msg->header.stamp);
 }
 
 void ControllerNode::onVelocity(const geometry_msgs::msg::TwistStamped::SharedPtr msg)
 {
-  if (mpc_enabled_ && ((now()-rclcpp::Time(msg->header.stamp)).seconds() < -0.05 ||
+  if (((now()-rclcpp::Time(msg->header.stamp)).seconds() < -0.05 ||
       (now()-rclcpp::Time(msg->header.stamp)).seconds() > 0.5 ||
       (mpc_velocity_in_map_ && !pose_ready_))) {
     speed_feedback_available_=false; return;
@@ -372,13 +371,13 @@ void ControllerNode::onVelocity(const geometry_msgs::msg::TwistStamped::SharedPt
     speed_feedback_available_ = false;
     return;
   }
-  vehicle_state_.vx = mpc_enabled_ && mpc_velocity_in_map_
+  vehicle_state_.vx = mpc_velocity_in_map_
     ? std::cos(vehicle_state_.yaw)*vx + std::sin(vehicle_state_.yaw)*vy : vx;
-  vehicle_state_.vy = mpc_enabled_ && mpc_velocity_in_map_
+  vehicle_state_.vy = mpc_velocity_in_map_
     ? -std::sin(vehicle_state_.yaw)*vx + std::cos(vehicle_state_.yaw)*vy : vy;
   vehicle_state_.velocity = speed;
   speed_feedback_available_ = true;
-  last_speed_feedback_time_ = mpc_enabled_ ? rclcpp::Time(msg->header.stamp) : now();
+  last_speed_feedback_time_ = rclcpp::Time(msg->header.stamp);
 }
 
 double ControllerNode::computeSpeedPid(double target_speed)
@@ -427,12 +426,12 @@ double ControllerNode::computeThrottleBrake(double target_speed)
 
 void ControllerNode::onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg)
 {
-  if (mpc_enabled_ && msg->header.frame_id != "map") {
+  if (msg->header.frame_id != "map") {
     waypoints_ready_ = false;
     RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "MPC requires waypoints in map frame");
     return;
   }
-  last_waypoints_time_ = mpc_enabled_ ? rclcpp::Time(msg->header.stamp) : now();
+  last_waypoints_time_ = rclcpp::Time(msg->header.stamp);
   for (const auto & wp : msg->waypoints) {
     if (!std::isfinite(wp.pose.pose.position.x) || !std::isfinite(wp.pose.pose.position.y) ||
       !std::isfinite(wp.twist.twist.linear.x) || wp.twist.twist.linear.x < 0) {
@@ -552,90 +551,7 @@ void ControllerNode::controlLoop()
   }
   if (mission_complete_) return;
 
-  const auto loop_time = now();
-  if (mpc_enabled_) { runMpc(loop_time); return; }
-
-  double lookahead_override = 0.0;
-  if (mission_mode_ == MissionState::MISSION_SKIDPAD) {
-    lookahead_override = skidpad_lookahead_;
-  } else if (mission_mode_ == MissionState::MISSION_TRACKDRIVE) {
-    lookahead_override = trackdriveLookahead(loop_time);
-  }
-  auto raw_cmd = pure_pursuit_->compute(
-    vehicle_state_, waypoints_, lookahead_override);
-
-  if (mission_mode_ == MissionState::MISSION_TRACKDRIVE && raw_cmd.valid) {
-    const int target_index = pure_pursuit_->targetIndex();
-    if (target_index >= 0 &&
-        target_index < static_cast<int>(waypoints_.size())) {
-      raw_cmd.velocity = waypoints_[target_index].twist.twist.linear.x;
-    }
-    last_valid_trackdrive_cmd_ = raw_cmd;
-    last_valid_trackdrive_cmd_time_ = loop_time;
-    last_valid_trackdrive_cmd_ready_ = true;
-  }
-
-  const MissionConfig & cfg = configFor(mission_mode_);
-  if (cfg.has_finish &&
-      pure_pursuit_->progressIndex() == static_cast<int>(waypoints_.size()) - 1 &&
-      std::hypot(
-        waypoints_.back().pose.pose.position.x - vehicle_state_.x,
-        waypoints_.back().pose.pose.position.y - vehicle_state_.y) <=
-        cfg.finish_position_tolerance &&
-      vehicle_state_.velocity <= cfg.finish_speed_threshold)
-  {
-    publishMissionComplete();
-    return;
-  }
-
-  if (!raw_cmd.valid) {
-    const bool can_hold_trackdrive_cmd =
-      mission_mode_ == MissionState::MISSION_TRACKDRIVE &&
-      last_valid_trackdrive_cmd_ready_ &&
-      (loop_time - last_valid_trackdrive_cmd_time_).seconds() <=
-        std::max(0.0, trackdrive_target_loss_hold_time_);
-    if (can_hold_trackdrive_cmd) {
-      raw_cmd = last_valid_trackdrive_cmd_;
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-        "No forward waypoint target available; holding last Trackdrive command at %.2f m/s.",
-        raw_cmd.velocity);
-    } else {
-      resetControlPipeline();
-      publishZeroCommand(" [no forward target]");
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-        "No forward waypoint target available; publishing stop command.");
-      return;
-    }
-  }
-
-  if (!std::isfinite(raw_cmd.steering_angle) || !std::isfinite(raw_cmd.velocity)) {
-    resetControlPipeline();
-    publishZeroCommand(" [non-finite control]");
-    return;
-  }
-  auto filtered = twist_filter_->filter(raw_cmd.steering_angle, raw_cmd.velocity);
-
-  const double throttle_brake = computeThrottleBrake(filtered.velocity);
-  autoware_msgs::msg::Command cmd;
-  cmd.header.stamp = loop_time;
-  cmd.header.frame_id = "base_link";
-  cmd.speed    = filtered.velocity;
-  cmd.angle    = filtered.steering_angle;
-  cmd.throttle_brake = throttle_brake;
-  cmd_pub_->publish(cmd);
-
-  RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500, "%s",
-    controlLine(raw_cmd.steering_angle, raw_cmd.velocity,
-      cmd.angle, cmd.speed, throttle_brake, "").c_str());
-
-  if (target_viz_pub_->get_subscription_count() > 0 &&
-      pure_pursuit_->targetIndex() < static_cast<int>(waypoints_.size()))
-  {
-    const auto & wp = waypoints_[pure_pursuit_->targetIndex()];
-    publishVisualization(
-      wp.pose.pose.position.x,
-      wp.pose.pose.position.y);
-  }
+  runMpc(now());
 }
 
 void ControllerNode::runMpc(const rclcpp::Time &loop_time) {

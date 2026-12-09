@@ -76,7 +76,6 @@ private:
   std::unique_ptr<PurePursuit>  pure_pursuit_;
   std::unique_ptr<TwistFilter>  twist_filter_;
 
-  bool mpc_enabled_{true};
   MpcConfig mpc_config_;
   std::unique_ptr<MPC> mpc_;
   std::unique_ptr<MpcReferenceBuilder> mpc_reference_;

@@ -17,7 +17,6 @@ controller_node:
     # 测量与路径位置必须使用同一个质心参考点；速度为车体 X前/Y左。
     # rear_length 暂以轴距一半初始化，实车使用前须测量质心到后轴距离。
     mpc:
-      enabled: true  # false 可恢复原 Pure Pursuit + PID
       rear_length: 0.807  # m，质心到后轴距离，不是轴距
       velocity_in_map_frame: false  # true: 将速度由 map 旋转到车体系
       prediction:

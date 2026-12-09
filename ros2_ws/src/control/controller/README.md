@@ -1,6 +1,6 @@
 # 当前默认：五维 LTV-MPC
 
-正常驾驶默认启用 MPC；`mpc.enabled: false` 可切回下文的 Pure Pursuit + PID。
+正常驾驶固定使用 MPC，已移除 MPC / Pure Pursuit 控制算法切换入口。
 车检、制动台架、任务使能与急停入口保留原流程。MPC 失败不回放旧驱动请求。
 
 ## 状态、模型和代价
@@ -78,7 +78,7 @@ python3 src/control/controller/test/ros_mpc_smoke.py \
 本目录为独立的 `/home/czh/WUTA-MPC` 工作副本，原 `/home/czh/WUTA` 未作修改。
 基线为 WUTA `d5b8ac0`、WUTA-FSD `33eb31c`，子模块固定到主仓库记录的提交。
 从原工作副本迁入 `MPC.hpp`、`MPC.cpp`、算法测试和 MPC 节点接线；
-保留新版控制节点的急停锁存、任务流程、Pure Pursuit 和各赛项参数。
+保留新版控制节点的急停锁存、任务流程和各赛项纵向执行参数。
 未复制旧版启动文件、旧惯导适配器或旧规划器修改。
 
 新版 `/planning/final_waypoints` 的 Lane 和 `/localization/pose` 均为 map，
@@ -111,11 +111,8 @@ python3 src/control/controller/test/ros_mpc_sim_smoke.py
 当前验证不代表实车验证或完整赛道性能验证。新版车辆模型固定输出 vy=0，
 高速侧偏反馈的真实性仍受该上游实现限制；本次没有替换车辆动力学。
 
+## 控制模式
 
-## GUI 选择控制算法
-
-从 `/home/czh/WUTA-MPC` 运行 `python3 -m wuta_gui`，在“启动仿真”页的
-“控制算法”中选择“ MPC（模型预测控制）”或“Pure Pursuit + PID”。默认 MPC。
-选择随本次启动生效，不改写 controller.yaml；仿真运行期间不可切换，停止后可重新选择。
-命令行同样支持 `./start_simulator.sh controller_algorithm:=pure_pursuit` 或
-`controller_algorithm:=mpc`。修改 launch 文件后需重新构建 simulator_bringup。
+正常驾驶固定运行 MPC；GUI 和命令行不再提供 MPC / Pure Pursuit 选择，
+控制器不再声明 `mpc.enabled` 参数。车检、制动台架、任务使能和急停仍走原流程。
+纵向执行仍由速度 PID 将 MPC 的速度请求转为驱动或制动开度。
