@@ -12,6 +12,7 @@
   <depend>visualization_msgs</depend>
   <depend>autoware_msgs</depend>
   <depend>wuta_msgs</depend>
+  <depend>eigen</depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

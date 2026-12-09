@@ -15,6 +15,7 @@
 #include "controller/pure_pursuit.hpp"
 #include "controller/twist_filter.hpp"
 #include "controller/speed_pid.hpp"
+#include "controller/MPC.hpp"
 
 namespace controller
 {
@@ -47,6 +48,7 @@ private:
   void onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg);
   void onEmergency(const std_msgs::msg::Bool::SharedPtr msg);
   void controlLoop();
+  void runMpc(const rclcpp::Time & loop_time);
   void runInspection();
   void runBrakeBench();
   void publishBenchCommand(double throttle_brake = 0.0, uint8_t target = 0);
@@ -74,6 +76,20 @@ private:
   std::unique_ptr<PurePursuit>  pure_pursuit_;
   std::unique_ptr<TwistFilter>  twist_filter_;
 
+  bool mpc_enabled_{true};
+  MpcConfig mpc_config_;
+  std::unique_ptr<MPC> mpc_;
+  std::unique_ptr<MpcReferenceBuilder> mpc_reference_;
+  MpcInput mpc_applied_{MpcInput::Zero()};
+  double mpc_control_dt_{0.02};
+  double mpc_speed_request_{0};
+  bool mpc_speed_request_ready_{false};
+  double mpc_speed_error_limit_{1.0};
+  double mpc_path_timeout_{0.5};
+  bool mpc_velocity_in_map_{false};
+  rclcpp::Time last_waypoints_time_;
+
+  // 各赛项独立调参
   MissionConfig accel_cfg_;
   MissionConfig ebs_cfg_;
   MissionConfig skidpad_cfg_;

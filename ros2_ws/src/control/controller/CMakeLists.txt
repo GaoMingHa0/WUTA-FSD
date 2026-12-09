@@ -10,11 +10,13 @@ find_package(std_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(autoware_msgs REQUIRED)
 find_package(wuta_msgs REQUIRED)
+find_package(Eigen3 REQUIRED)
 
 add_executable(controller_node
   src/controller_node.cpp
   src/pure_pursuit.cpp
   src/twist_filter.cpp
+  src/MPC.cpp
 )
 
 target_include_directories(controller_node PUBLIC
@@ -28,6 +30,10 @@ ament_target_dependencies(controller_node
   visualization_msgs
   autoware_msgs
   wuta_msgs
+)
+
+target_link_libraries(controller_node
+  Eigen3::Eigen
 )
 
 install(TARGETS controller_node
@@ -49,6 +55,10 @@ if(BUILD_TESTING)
   add_executable(test_speed_pid test/test_speed_pid.cpp)
   target_include_directories(test_speed_pid PRIVATE include)
   add_test(NAME speed_pid COMMAND test_speed_pid)
+  add_executable(test_mpc test/test_mpc.cpp src/MPC.cpp)
+  target_include_directories(test_mpc PRIVATE include)
+  target_link_libraries(test_mpc Eigen3::Eigen)
+  add_test(NAME mpc COMMAND test_mpc)
 endif()
 
 ament_package()

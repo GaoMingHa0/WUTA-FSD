@@ -13,6 +13,41 @@ controller_node:
       accel_alpha: 1.0  # 加速平滑系数(0~1)；越大加速越跟手
       decel_alpha: 1.0  # 减速响应系数(0~1)；越大减速越跟手
 
+    # ---------- 五维 LTV-MPC ----------
+    # 测量与路径位置必须使用同一个质心参考点；速度为车体 X前/Y左。
+    # rear_length 暂以轴距一半初始化，实车使用前须测量质心到后轴距离。
+    mpc:
+      enabled: true  # false 可恢复原 Pure Pursuit + PID
+      rear_length: 0.807  # m，质心到后轴距离，不是轴距
+      velocity_in_map_frame: false  # true: 将速度由 map 旋转到车体系
+      prediction:
+        horizon: 10  # 控制区间数，状态节点数为 horizon+1
+        min_horizon: 5  # 局部路径不足时，至少保留该数量的有效预测区间
+        dt: 0.1  # s，预测间隔，与 control.rate_hz 独立
+      weights:
+        state: [8.0, 8.0, 12.0, 1.0, 4.0]  # X,Y,psi,vy,vx
+        input: [0.5, 0.2]  # delta(rad), ax(m/s²)，相对参考控制
+        increment: [20.0, 1.0]  # 相邻控制量差，首项相对上周期请求
+      limits:
+        min_accel: -2.0  # m/s²
+        max_accel: 5.0  # m/s²
+        max_jerk: 5.0  # m/s³
+        max_speed: 15.0  # m/s
+        # 转角及转角速率沿用 vehicle.max_steer_angle/control.max_steering_rate_deg_s
+      max_lateral_correction: 1.0  # m/s，实测横向速度残差的常值扰动上限
+      actuation:
+        speed_error_limit: 1.0  # m/s，积分速度请求相对实测纵向速度的最大偏差
+      reference:
+        projection_window: 8.0  # m，匹配前向进度窗口与最大匹配距离
+        heading_gate: 1.4  # rad，拒绝反向路径匹配
+        curvature_window: 1.0  # m，曲率差分半窗口
+        path_timeout: 0.5  # s，路径接收超时
+      solver:
+        max_iterations: 1500
+        tolerance: 0.002
+        rho: 10.0
+        max_solve_time: 0.015  # s，须小于控制周期
+
     # ---------- 赛项：车检 ----------
     inspection:
       throttle: 0.10  # 恒定纵向开度[0,1]，直接下发，不走 PID

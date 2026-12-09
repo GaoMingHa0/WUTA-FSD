@@ -43,6 +43,48 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("Invalid control rate, steering rate or smoothing alpha");
   }
 
+  mpc_enabled_ = declare_parameter("mpc.enabled", true);
+  mpc_config_.wheel_base = vp.wheel_base;
+  mpc_config_.rear_length = declare_parameter("mpc.rear_length", 0.807);
+  mpc_config_.horizon = declare_parameter("mpc.prediction.horizon", mpc_config_.horizon);
+  mpc_config_.min_horizon = declare_parameter("mpc.prediction.min_horizon", mpc_config_.min_horizon);
+  mpc_config_.dt = declare_parameter("mpc.prediction.dt", mpc_config_.dt);
+  const auto load_weights = [this](const std::string & key, auto & weights) {
+    std::vector<double> defaults(weights.data(), weights.data()+weights.size());
+    auto values = declare_parameter<std::vector<double>>(key, defaults);
+    if (values.size()!=static_cast<size_t>(weights.size()))
+      throw std::invalid_argument(key + ": wrong number of weights");
+    for(size_t i=0;i<values.size();++i) weights[i]=values[i];
+  };
+  load_weights("mpc.weights.state", mpc_config_.q);
+  load_weights("mpc.weights.input", mpc_config_.r);
+  load_weights("mpc.weights.increment", mpc_config_.s);
+  mpc_config_.max_steer = vp.max_steer_angle * M_PI / 180.0;
+  mpc_config_.max_steer_rate = max_steering_rate_deg_s * M_PI / 180.0;
+  mpc_config_.min_accel = declare_parameter("mpc.limits.min_accel", mpc_config_.min_accel);
+  mpc_config_.max_accel = declare_parameter("mpc.limits.max_accel", mpc_config_.max_accel);
+  mpc_config_.max_jerk = declare_parameter("mpc.limits.max_jerk", mpc_config_.max_jerk);
+  mpc_config_.max_speed = declare_parameter("mpc.limits.max_speed", mpc_config_.max_speed);
+  mpc_config_.projection_window = declare_parameter("mpc.reference.projection_window", mpc_config_.projection_window);
+  mpc_config_.heading_gate = declare_parameter("mpc.reference.heading_gate", mpc_config_.heading_gate);
+  mpc_config_.curvature_window = declare_parameter("mpc.reference.curvature_window", mpc_config_.curvature_window);
+  mpc_config_.max_lateral_correction = declare_parameter("mpc.max_lateral_correction", mpc_config_.max_lateral_correction);
+  mpc_config_.max_iterations = declare_parameter("mpc.solver.max_iterations", mpc_config_.max_iterations);
+  mpc_config_.tolerance = declare_parameter("mpc.solver.tolerance", mpc_config_.tolerance);
+  mpc_config_.rho = declare_parameter("mpc.solver.rho", mpc_config_.rho);
+  mpc_config_.max_solve_time = declare_parameter("mpc.solver.max_solve_time", mpc_config_.max_solve_time);
+  mpc_speed_error_limit_ = declare_parameter("mpc.actuation.speed_error_limit", 1.0);
+  mpc_path_timeout_ = declare_parameter("mpc.reference.path_timeout", mpc_path_timeout_);
+  mpc_velocity_in_map_ = declare_parameter("mpc.velocity_in_map_frame", false);
+  mpc_control_dt_ = 1.0 / rate_hz;
+  if (!std::isfinite(mpc_speed_error_limit_) || mpc_speed_error_limit_<=0 ||
+      !std::isfinite(mpc_path_timeout_) || mpc_path_timeout_<=0 ||
+      mpc_config_.max_solve_time>=mpc_control_dt_)
+    throw std::invalid_argument("MPC path timeout must be positive; solver budget must be below control period");
+  mpc_ = std::make_unique<MPC>(mpc_config_);
+  mpc_reference_ = std::make_unique<MpcReferenceBuilder>(mpc_config_);
+
+  // 各赛项独立调参
   loadMissionConfig();
   brake_bench_mode_ = declare_parameter("brake_bench_mode", false);
   bench_delay_sec_ = declare_parameter("acceleration.bench_brake.delay_sec", 5.0);
@@ -283,11 +325,19 @@ void ControllerNode::resetSpeedPid()
 void ControllerNode::resetControlPipeline()
 {
   twist_filter_->reset();
+  mpc_applied_.setZero();
+  mpc_speed_request_ready_ = false;
+  if (mpc_reference_) mpc_reference_->reset();
   last_valid_trackdrive_cmd_ready_ = false;
 }
 
 void ControllerNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
+  if (mpc_enabled_ && (msg->header.frame_id!="map" ||
+      (now()-rclcpp::Time(msg->header.stamp)).seconds() < -0.05 ||
+      (now()-rclcpp::Time(msg->header.stamp)).seconds() > pose_timeout_sec_)) {
+    pose_ready_=false; return;
+  }
   const auto & p = msg->pose.position;
   const auto & rotation = msg->pose.orientation;
   const double norm2 = rotation.x * rotation.x + rotation.y * rotation.y +
@@ -305,11 +355,16 @@ void ControllerNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg
     norm2 - 2.0 * (q.y * q.y + q.z * q.z));
 
   pose_ready_ = true;
-  last_pose_time_ = now();
+  last_pose_time_ = mpc_enabled_ ? rclcpp::Time(msg->header.stamp) : now();
 }
 
 void ControllerNode::onVelocity(const geometry_msgs::msg::TwistStamped::SharedPtr msg)
 {
+  if (mpc_enabled_ && ((now()-rclcpp::Time(msg->header.stamp)).seconds() < -0.05 ||
+      (now()-rclcpp::Time(msg->header.stamp)).seconds() > 0.5 ||
+      (mpc_velocity_in_map_ && !pose_ready_))) {
+    speed_feedback_available_=false; return;
+  }
   const double vx = msg->twist.linear.x;
   const double vy = msg->twist.linear.y;
   const double speed = std::hypot(vx, vy);
@@ -317,11 +372,13 @@ void ControllerNode::onVelocity(const geometry_msgs::msg::TwistStamped::SharedPt
     speed_feedback_available_ = false;
     return;
   }
-  vehicle_state_.vx = vx;
-  vehicle_state_.vy = vy;
+  vehicle_state_.vx = mpc_enabled_ && mpc_velocity_in_map_
+    ? std::cos(vehicle_state_.yaw)*vx + std::sin(vehicle_state_.yaw)*vy : vx;
+  vehicle_state_.vy = mpc_enabled_ && mpc_velocity_in_map_
+    ? -std::sin(vehicle_state_.yaw)*vx + std::cos(vehicle_state_.yaw)*vy : vy;
   vehicle_state_.velocity = speed;
   speed_feedback_available_ = true;
-  last_speed_feedback_time_ = now();
+  last_speed_feedback_time_ = mpc_enabled_ ? rclcpp::Time(msg->header.stamp) : now();
 }
 
 double ControllerNode::computeSpeedPid(double target_speed)
@@ -370,6 +427,12 @@ double ControllerNode::computeThrottleBrake(double target_speed)
 
 void ControllerNode::onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg)
 {
+  if (mpc_enabled_ && msg->header.frame_id != "map") {
+    waypoints_ready_ = false;
+    RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "MPC requires waypoints in map frame");
+    return;
+  }
+  last_waypoints_time_ = mpc_enabled_ ? rclcpp::Time(msg->header.stamp) : now();
   for (const auto & wp : msg->waypoints) {
     if (!std::isfinite(wp.pose.pose.position.x) || !std::isfinite(wp.pose.pose.position.y) ||
       !std::isfinite(wp.twist.twist.linear.x) || wp.twist.twist.linear.x < 0) {
@@ -430,6 +493,7 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
     msg->state == MissionState::RACE);
 
   if (mission_mode_ != prev_mission) {
+    resetControlPipeline();
     applyMissionConfig(mission_mode_);
     resetSpeedPid();
   }
@@ -489,6 +553,7 @@ void ControllerNode::controlLoop()
   if (mission_complete_) return;
 
   const auto loop_time = now();
+  if (mpc_enabled_) { runMpc(loop_time); return; }
 
   double lookahead_override = 0.0;
   if (mission_mode_ == MissionState::MISSION_SKIDPAD) {
@@ -571,6 +636,79 @@ void ControllerNode::controlLoop()
       wp.pose.pose.position.x,
       wp.pose.pose.position.y);
   }
+}
+
+void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
+  const double velocity_age =
+      speed_feedback_available_ ? (loop_time - last_speed_feedback_time_).seconds() : 1e9;
+  const double path_age = (loop_time - last_waypoints_time_).seconds();
+  if (velocity_age < 0 || velocity_age > 0.5 || path_age < 0 || path_age > mpc_path_timeout_) {
+    resetControlPipeline();
+    publishZeroCommand(" [MPC stale input]");
+    return;
+  }
+  const auto &mission = configFor(mission_mode_);
+  std::vector<MpcPathPoint> path;
+  for (const auto &wp : waypoints_)
+    path.push_back({wp.pose.pose.position.x, wp.pose.pose.position.y, wp.twist.twist.linear.x});
+  // Trackdrive endpoints are the end of local visibility, not a planned stop.
+  mpc_reference_->setPath(path, mission.has_finish);
+  MpcState measured;
+  measured << vehicle_state_.x, vehicle_state_.y, vehicle_state_.yaw, vehicle_state_.vy,
+      vehicle_state_.vx;
+  auto reference = mpc_reference_->build(measured);
+  if (mission.has_finish && reference.terminal &&
+      std::hypot(path.back().x - measured[0], path.back().y - measured[1]) <=
+          mission.finish_position_tolerance &&
+      vehicle_state_.velocity <= mission.finish_speed_threshold) {
+    publishMissionComplete();
+    return;
+  }
+  auto result = mpc_->solve(measured, reference, mpc_applied_, mpc_control_dt_);
+  if (!result.success) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "MPC stopped: %s",
+                         result.status.c_str());
+    // A stale or infeasible solution must never replay positive drive.
+    mpc_applied_.setZero();
+    mpc_speed_request_ready_ = false;
+    resetSpeedPid();
+    autoware_msgs::msg::Command cmd;
+    cmd.header.stamp = loop_time;
+    cmd.header.frame_id = "base_link";
+    cmd.throttle_brake = -brake_max_opening_;
+    cmd_pub_->publish(cmd);
+    return;
+  }
+  // Integrate the acceleration request across control ticks. Re-anchoring it to
+  // measured speed every tick would leave only a tiny PID error and no acceleration.
+  if (!mpc_speed_request_ready_) {
+    mpc_speed_request_ = std::max(0.0, measured[4]);
+    mpc_speed_request_ready_ = true;
+  }
+  mpc_speed_request_ = std::clamp(
+      mpc_speed_request_ + result.input[1] * mpc_control_dt_,
+      std::min(mpc_config_.max_speed, std::max(0.0, measured[4] - mpc_speed_error_limit_)),
+      std::min(mpc_config_.max_speed, std::max(0.0, measured[4]) + mpc_speed_error_limit_));
+  const double vx_target = mpc_speed_request_;
+  const double vy_target =
+      mpc_config_.rear_length / mpc_config_.wheel_base * vx_target * std::tan(result.input[0]);
+  const double speed_target = std::hypot(vx_target, vy_target);
+  // Existing speed PID converts the accumulated velocity request to signed opening.
+  const double effort = computeThrottleBrake(speed_target);
+  autoware_msgs::msg::Command cmd;
+  cmd.header.stamp = loop_time;
+  cmd.header.frame_id = "base_link";
+  cmd.speed = speed_target;
+  cmd.angle = result.input[0] * 180.0 / M_PI;
+  cmd.throttle_brake = effort;
+  cmd_pub_->publish(cmd);
+  mpc_applied_ = result.input; // applied steering and requested acceleration, not pedal opening
+  RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
+                       "MPC s=%.2f delta=%.2f deg ax=%.3f m/s2 target=%.2f m/s opening=%.3f horizon=%zu/%d",
+                       reference.progress, cmd.angle, result.input[1], cmd.speed,
+                       cmd.throttle_brake, reference.inputs.size(), mpc_config_.horizon);
+  if (target_viz_pub_->get_subscription_count() > 0 && reference.states.size() > 1)
+    publishVisualization(reference.states[1][0], reference.states[1][1]);
 }
 
 void ControllerNode::publishBenchCommand(double throttle_brake, uint8_t target)
