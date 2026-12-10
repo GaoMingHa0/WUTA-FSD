@@ -303,9 +303,9 @@ IDLE(0) ──► READY(1) ──GO──► EXPLORE(3) ──地图闭环──
 
 **三套几何策略（按"信息完整度"降级）**
 
-1. **局部配对（online）**：在 `lookahead_distance = 15 m` 内取红/蓝锥桶做左右配对，取中点连成中心线。15 m 这个值有明确约束：要大于控制器高速前视（7 m/s × 2.0 s = 14 m），又不能大到把发卡弯另一侧的锥桶拉进来。
+1. **局部配对（online）**：在 `lookahead_distance = 15 m` 内取蓝/黄锥桶做左右配对，取中点连成中心线。15 m 这个值有明确约束：要大于控制器高速前视（7 m/s × 2.0 s = 14 m），又不能大到把发卡弯另一侧的锥桶拉进来。
 2. **全局配对（frozen）**：地图闭环后按环路拓扑配对，宽度门限 `1.5 ~ 7.5 m`，去重 `0.75 m`；若颜色标签有误导致闭合失败，退回**几何配对**——用每个锥桶的局部切线方向筛"横向配对"（`global_geometry_neighbor_count = 8`、`neighbor_distance = 5.0`、`max_tangent_alignment = 0.45`）。
-3. **直线加速专用拟合**：`acceleration` 段，红左蓝右各拟合一条直线（`inlier_distance = 0.25`、`min_inlier_ratio = 0.65`、`min_span = 4.0`、宽 `1.5~7.5`、与车头夹角 ≤ 0.60 rad、两线平行度 ≤ 0.14 rad），稳定 `3` 帧才输出。这条拟合结果**同时被 `path_generator` 借去当"直线方向锚"**。
+3. **直线加速专用拟合**：`acceleration` 段，蓝左黄右各拟合一条直线（`inlier_distance = 0.25`、`min_inlier_ratio = 0.65`、`min_span = 4.0`、宽 `1.5~7.5`、与车头夹角 ≤ 0.60 rad、两线平行度 ≤ 0.14 rad），稳定 `3` 帧才输出。这条拟合结果**同时被 `path_generator` 借去当"直线方向锚"**。
 
 **置信度公式**（写死在代码里）：
 
@@ -652,7 +652,7 @@ can_interface ──/system/start_command──► mission_manager
 | --- | --- |
 | `Cone` | `position`（传感器或 map 系）、`color`（uint8）、`confidence`（0~1） |
 | `ConeArray` | `header`（时间戳 + 传感器 frame）、`cones` |
-| `ConeMap` | `header`（frame_id=map）、`red_cones`、`blue_cones`、`yellow_cones`、`orange_cones`、`unknown_cones`、`is_closed` |
+| `ConeMap` | `header`（frame_id=map）、`red_cones`（起终区）、`blue_cones`（左边界）、`yellow_cones`（右边界）、`orange_cones`（起终线）、`unknown_cones`、`is_closed`、`quality_ok` |
 | `MissionState` | `state`、`localization_mode`、`description` |
 
 ### 7.2 `controller` / `can_interface`
@@ -671,7 +671,7 @@ can_interface ──/system/start_command──► mission_manager
 
 ### 7.4 `cone_map_builder` 关键参数
 
-`merge_distance=0.5`、`consolidation_distance=1.0`、`min_hit_count=3`、`localization_jump_threshold=1.0`、`localization_jump_max_speed=15.0`、`localization_jump_cooldown_sec=2.0`、`loop_closure_distance=3.0`、`mapping_laps=1`、`min_red_cones=12`、`min_blue_cones=12`、`min_map_average_confidence=0.40`、`min_map_color_balance=0.35`、`assign_colors=true`、`map_save_path=/tmp/wuta_cone_map.yaml`。闭合时按 `closure_low_support_*` 清理弱支持轨迹。
+`merge_distance=0.5`、`consolidation_distance=1.0`、`min_hit_count=3`、`localization_jump_threshold=1.0`、`localization_jump_max_speed=15.0`、`localization_jump_cooldown_sec=2.0`、`loop_closure_distance=3.0`、`mapping_laps=1`、`min_red_cones=12`、`min_blue_cones=12`、`min_map_average_confidence=0.40`、`min_map_color_balance=0.35`、`assign_colors=true`、`map_save_path=/tmp/wuta_cone_map.yaml`。闭合时按 `closure_low_support_*` 清理弱支持轨迹。以上参数用于真实感知模式；当前默认仿真走 `use_track_truth_map:=true`，不启动本节点。
 
 ### 7.5 `lidar_detection`
 

@@ -302,8 +302,8 @@ void MissionManager::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr msg)
   if (current_state_ == State::EXPLORE) {
     RCLCPP_INFO(
       get_logger(),
-      "Cone map closed. red=%zu blue=%zu quality=%s",
-      msg->red_cones.size(), msg->blue_cones.size(),
+      "Cone map closed. blue=%zu yellow=%zu quality=%s",
+      msg->blue_cones.size(), msg->yellow_cones.size(),
       map_quality_ok_ ? "PASS" : "FAIL");
     transitionTo(State::MAPPING_DONE);
   }

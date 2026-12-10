@@ -1,38 +1,42 @@
 boundary_detector_node:
   ros__parameters:
-    # Keep this above the controller high-speed lookahead (7 m/s * 2.0 = 14 m),
-    # but avoid pulling in far hairpin branches from the other side of a compact map.
-    lookahead_distance: 15.0   # m - cones within this range used for online centerline
-    desired_velocity: 7.0      # m/s — waypoint velocity (overridden by path_generator)
-    local_pairing_min_streak: 3 # cycles before geometry-only pairing fallback
-    # If one color is nearly missing, use local left/right pairing immediately.
+    # ==================== 局部在线配对（EXPLORE / 未冻结） ====================
+    # 中心线来自蓝色（左）与黄色（右）锥桶配对；红色/橙色不参与。
+    # lookahead 要大于控制器高速前视（7 m/s × 2.0 s = 14 m），
+    # 又不能大到把发夹弯另一侧的锥桶拉进来。
+    lookahead_distance: 15.0                    # m，在线配对使用的锥桶距离
+    desired_velocity: 7.0                       # m/s，航点速度（path_generator 会覆盖）
+    local_pairing_min_streak: 3                 # 次，连续短配对多少帧后启用几何兜底
+    # 某一侧颜色几乎缺失时，立即改用局部左/右几何配对。
     local_pairing_color_imbalance_ratio: 0.20
-    delaunay_min_waypoints: 3  # reject shorter Delaunay fallbacks; they often reverse in tight turns
+    delaunay_min_waypoints: 3                   # 个，Delaunay 兜底最少航点数（过短易在急弯反向）
 
-    # Frozen centerline built once from the confirmed closed cone map.
-    global_pairing_min_width: 1.5
-    global_pairing_max_width: 7.5
-    global_pairing_dedup_distance: 0.75
-    # If sparse side-label errors break the colored loop, estimate each cone's
-    # boundary tangent and retain only cross-track pairs nearly perpendicular to it.
-    global_geometry_neighbor_count: 8
-    global_geometry_neighbor_distance: 5.0
-    global_geometry_max_tangent_alignment: 0.45
-    global_max_segment_length: 10.0
-    global_max_closure_distance: 8.0
-    global_min_waypoints: 20
-    global_min_coverage_ratio: 0.60
+    # ==================== 全局冻结中心线（闭环后） ====================
+    # 从已闭环的 ConeMap 一次性生成全局中心线并冻结。
+    global_pairing_min_width: 1.5               # m，左右边界最小宽度
+    global_pairing_max_width: 7.5               # m，左右边界最大宽度
+    global_pairing_dedup_distance: 0.75         # m，候选中点去重距离
+    # 少量侧别标签错误导致彩色闭环失败时，用每个锥桶的局部切向筛选
+    # “横向配对”，只保留近似垂直于切向的锥桶对。
+    global_geometry_neighbor_count: 8           # 个，局部切向邻域锥桶数
+    global_geometry_neighbor_distance: 5.0      # m，邻域搜索半径
+    global_geometry_max_tangent_alignment: 0.45 # 横向配对与切向的最大对齐度
+    global_max_segment_length: 10.0             # m，相邻航点最大段长
+    global_max_closure_distance: 8.0            # m，首尾闭合距离上限
+    global_min_waypoints: 20                    # 个，全局中心线最少航点数
+    global_min_coverage_ratio: 0.60             # 覆盖率下限（已配对点数 / 边界锥数）
 
-    # Straight acceleration: red=left / blue=right, map coordinates; radians/metres.
+    # ==================== 直线加速拟合（ACCELERATION） ====================
+    # 蓝左、黄右各拟合一条直线；两线需平行、宽度合理且纵向有重叠。
     acceleration:
-      min_cones_per_side: 3
-      inlier_distance: 0.25
-      min_inlier_ratio: 0.65
-      min_span: 4.0             # shared longitudinal observation span, not finish distance
-      min_width: 1.5
-      max_width: 7.5
-      max_heading_angle: 0.60  # initial vehicle heading disambiguates forward/backward
-      max_parallel_angle: 0.14
-      forward_range: 40.0
-      lateral_range: 8.0
-      stable_frames: 3
+      min_cones_per_side: 3                     # 个，单侧最少锥桶数
+      inlier_distance: 0.25                     # m，RANSAC 内点残差阈值
+      min_inlier_ratio: 0.65                    # 内点比例下限
+      min_span: 4.0                             # m，两线共享的纵向观测跨度（非终点距离）
+      min_width: 1.5                            # m，两线宽度下限
+      max_width: 7.5                            # m，两线宽度上限
+      max_heading_angle: 0.60                   # rad，与初始车头夹角上限（区分前后）
+      max_parallel_angle: 0.14                  # rad，两线平行度上限
+      forward_range: 40.0                       # m，向前取点范围
+      lateral_range: 8.0                        # m，侧向取点范围
+      stable_frames: 3                          # 帧，连续稳定多少帧后冻结

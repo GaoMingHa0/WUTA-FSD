@@ -253,7 +253,7 @@ def test_unknown_observations_use_red_left_blue_right_only_when_enabled(ros, ass
     assert tuple(c.color for c in sorted(cones, key=lambda c: -c.position.y)) == expected
 
 
-def test_boundary_pairs_red_left_and_blue_right(ros):
+def test_boundary_pairs_blue_left_and_yellow_right(ros):
     ros.start('boundary_detector', 'boundary_detector_node', remaps={
         '/mapping/cone_map': 'input', '/localization/pose': 'pose', '/system/mission_state': 'mission',
         '/planning/centerline': 'lane'})
@@ -269,11 +269,11 @@ def test_boundary_pairs_red_left_and_blue_right(ros):
         missions.publish(mission)
         m = ConeMap()
         m.header.frame_id, m.header.stamp = 'map', ros.stamp()
-        m.red_cones = [cone(x, 2, Cone.COLOR_RED) for x in (2, 5, 8, 11)]
-        m.blue_cones = [cone(x, -2, Cone.COLOR_BLUE) for x in (2, 5, 8, 11)]
-        # Special markers sit on another line and must not distort red/blue pairing.
+        m.blue_cones = [cone(x, 2, Cone.COLOR_BLUE) for x in (2, 5, 8, 11)]
+        m.yellow_cones = [cone(x, -2, Cone.COLOR_YELLOW) for x in (2, 5, 8, 11)]
+        # Start/finish markers sit on another line and must not distort boundary pairing.
         m.orange_cones = [cone(x, 5, Cone.COLOR_ORANGE) for x in (2, 5, 8, 11)]
-        m.yellow_cones = [cone(x, 5, Cone.COLOR_YELLOW) for x in (2, 5, 8, 11)]
+        m.red_cones = [cone(x, 5, Cone.COLOR_RED) for x in (2, 5, 8, 11)]
         maps.publish(m)
 
     ros.wait(lambda: lanes and len(lanes[-1].waypoints) >= 3, send)
@@ -320,7 +320,7 @@ def test_debug_filters_red_and_orange_independently(ros, debug_color):
 
 
 @pytest.mark.parametrize("rotation_deg", [0, -173, 90, 180, -90])
-def test_closed_red_blue_map_produces_counterclockwise_global_centerline(ros, rotation_deg):
+def test_closed_blue_yellow_map_produces_counterclockwise_global_centerline(ros, rotation_deg):
     ros.start('boundary_detector', 'boundary_detector_node', remaps={
         '/mapping/cone_map': 'input', '/localization/pose': 'pose', '/system/mission_state': 'mission',
         '/planning/centerline': 'lane', '/planning/global_centerline_ready': 'ready'})
@@ -346,8 +346,8 @@ def test_closed_red_blue_map_produces_counterclockwise_global_centerline(ros, ro
         m.header.frame_id, m.header.stamp, m.is_closed = 'map', ros.stamp(), True
         for index in range(40):
             theta = index * 2 * math.pi / 40
-            m.red_cones.append(cone(ox + 8 * math.cos(theta+rotation), oy + 8 * math.sin(theta+rotation), Cone.COLOR_RED))
-            m.blue_cones.append(cone(ox + 12 * math.cos(theta+rotation), oy + 12 * math.sin(theta+rotation), Cone.COLOR_BLUE))
+            m.blue_cones.append(cone(ox + 8 * math.cos(theta+rotation), oy + 8 * math.sin(theta+rotation), Cone.COLOR_BLUE))
+            m.yellow_cones.append(cone(ox + 12 * math.cos(theta+rotation), oy + 12 * math.sin(theta+rotation), Cone.COLOR_YELLOW))
         maps.publish(m)
 
     ros.wait(lambda: ready and ready[-1].data and lanes and len(lanes[-1].waypoints) >= 20, send)

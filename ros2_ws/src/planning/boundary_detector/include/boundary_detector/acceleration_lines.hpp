@@ -81,12 +81,12 @@ inline double scatterYaw(const std::vector<LinePoint> & points, double heading)
 }
 
 inline AccelerationLines fitAccelerationLines(
-  const std::vector<LinePoint> & red, const std::vector<LinePoint> & blue,
+  const std::vector<LinePoint> & left_cones, const std::vector<LinePoint> & right_cones,
   double heading, const AccelerationLineConfig & cfg)
 {
   AccelerationLines result;
-  const auto left = accelerationInliers(red, heading, cfg);
-  const auto right = accelerationInliers(blue, heading, cfg);
+  const auto left = accelerationInliers(left_cones, heading, cfg);
+  const auto right = accelerationInliers(right_cones, heading, cfg);
   if (left.empty() || right.empty()) return result;
   if (std::abs(lineAngle(scatterYaw(left, heading)-scatterYaw(right, heading))) >
     cfg.max_parallel_angle) return result;
@@ -120,7 +120,7 @@ inline AccelerationLines fitAccelerationLines(
   rms = std::sqrt(rms/(left.size()+right.size()));
   if (rms > cfg.inlier_distance) return {};
   result.valid = true; result.yaw = yaw;
-  result.confidence = std::min(double(left.size())/red.size(), double(right.size())/blue.size()) *
+  result.confidence = std::min(double(left.size())/left_cones.size(), double(right.size())/right_cones.size()) *
     (1.0-0.5*std::min(1.0, rms/cfg.inlier_distance));
   return result;
 }

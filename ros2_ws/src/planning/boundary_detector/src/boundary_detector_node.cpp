@@ -246,13 +246,13 @@ void BoundaryDetectorNode::processAccelerationMap(const wuta_msgs::msg::ConeMap 
         }
         return points;
       };
-    const auto red = collect(map.red_cones), blue = collect(map.blue_cones);
-    const auto fit = fitAccelerationLines(red, blue, heading, acceleration_config_);
+    const auto left = collect(map.blue_cones), right = collect(map.yellow_cones);
+    const auto fit = fitAccelerationLines(left, right, heading, acceleration_config_);
     if (!fit.valid) {
       reject();
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-        "Acceleration fit rejected: red=%zu blue=%zu; need bilateral span, parallelism and width.",
-        red.size(), blue.size());
+        "Acceleration fit rejected: blue=%zu yellow=%zu; need bilateral span, parallelism and width.",
+        left.size(), right.size());
       return;
     }
     const bool stable = acceleration_fit_.valid &&
@@ -359,8 +359,8 @@ void BoundaryDetectorNode::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr ms
   auto points = coneMapToPoints(*msg);
   if (lane.waypoints.size() < 3 && points.size() < 4) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-      "Not enough cones for Trackdrive centerline (red=%zu, blue=%zu, total=%zu)",
-      msg->red_cones.size(), msg->blue_cones.size(), points.size());
+      "Not enough cones for Trackdrive centerline (blue=%zu, yellow=%zu, total=%zu)",
+      msg->blue_cones.size(), msg->yellow_cones.size(), points.size());
     return;
   }
 
@@ -419,8 +419,8 @@ std::vector<Point2d> BoundaryDetectorNode::coneMapToPoints(
     }
   };
 
-  addCones(map.red_cones, wuta_msgs::msg::Cone::COLOR_RED);  // red = left
-  addCones(map.blue_cones, wuta_msgs::msg::Cone::COLOR_BLUE);  // blue = right
+  addCones(map.blue_cones, wuta_msgs::msg::Cone::COLOR_BLUE);      // blue = left
+  addCones(map.yellow_cones, wuta_msgs::msg::Cone::COLOR_YELLOW);  // yellow = right
   addCones(map.unknown_cones, wuta_msgs::msg::Cone::COLOR_UNKNOWN);
 
   return points;
@@ -532,8 +532,8 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeLocalFrameCenterline(
     }
   };
 
-  add_cones(map.red_cones);
   add_cones(map.blue_cones);
+  add_cones(map.yellow_cones);
   add_cones(map.unknown_cones);
 
   if (left_cones.empty() || right_cones.empty()) {
@@ -711,7 +711,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
 {
   autoware_msgs::msg::Lane lane;
   confidence = 0.0;
-  if (!pose_ready_ || map.red_cones.empty() || map.blue_cones.empty()) {
+  if (!pose_ready_ || map.blue_cones.empty() || map.yellow_cones.empty()) {
     return lane;
   }
 
@@ -736,7 +736,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
   const double max_width = std::max(min_width, global_pairing_max_width_);
   const auto append_nearest_pairs = [min_width, max_width](
       std::vector<Candidate> & raw_candidates,
-      const auto & sources, const auto & targets, bool source_is_blue) {
+      const auto & sources, const auto & targets, bool source_is_left) {
       for (const auto & source : sources) {
         const auto nearest = std::min_element(
           targets.begin(), targets.end(),
@@ -750,18 +750,18 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
           });
         if (nearest == targets.end()) continue;
 
-        const auto & red = source_is_blue ? *nearest : source;
-        const auto & blue = source_is_blue ? source : *nearest;
+        const auto & left = source_is_left ? source : *nearest;
+        const auto & right = source_is_left ? *nearest : source;
         const double width = planeDistance(
-          red.position.x, red.position.y,
-          blue.position.x, blue.position.y);
+          left.position.x, left.position.y,
+          right.position.x, right.position.y);
         if (width < min_width || width > max_width) continue;
 
-        const double left_x = (red.position.x - blue.position.x) / width;
-        const double left_y = (red.position.y - blue.position.y) / width;
+        const double left_x = (left.position.x - right.position.x) / width;
+        const double left_y = (left.position.y - right.position.y) / width;
         raw_candidates.push_back({
-          0.5 * (red.position.x + blue.position.x),
-          0.5 * (red.position.y + blue.position.y),
+          0.5 * (left.position.x + right.position.x),
+          0.5 * (left.position.y + right.position.y),
           left_y,
           -left_x,
           width});
@@ -769,11 +769,11 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
     };
 
   std::vector<Candidate> colored_raw_candidates;
-  colored_raw_candidates.reserve(map.red_cones.size() + map.blue_cones.size());
+  colored_raw_candidates.reserve(map.blue_cones.size() + map.yellow_cones.size());
   append_nearest_pairs(
-    colored_raw_candidates, map.red_cones, map.blue_cones, false);
+    colored_raw_candidates, map.blue_cones, map.yellow_cones, true);
   append_nearest_pairs(
-    colored_raw_candidates, map.blue_cones, map.red_cones, true);
+    colored_raw_candidates, map.yellow_cones, map.blue_cones, false);
 
   const auto order_candidates =
     [this](std::vector<Candidate> raw_candidates) -> OrderedCandidateSet {
@@ -934,7 +934,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
 
   auto selected = order_candidates(std::move(colored_raw_candidates));
   const std::size_t colored_boundary_count =
-    std::min(map.red_cones.size(), map.blue_cones.size());
+    std::min(map.blue_cones.size(), map.yellow_cones.size());
   double coverage = 0.0;
   bool using_geometry_fallback =
     !passes_quality(selected, colored_boundary_count, coverage);
@@ -951,14 +951,14 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
     };
     std::vector<GeometryPoint> points;
     points.reserve(
-      map.red_cones.size() + map.blue_cones.size() + map.unknown_cones.size());
+      map.blue_cones.size() + map.yellow_cones.size() + map.unknown_cones.size());
     const auto append_points = [&points](const auto & cones) {
         for (const auto & cone : cones) {
           points.push_back({cone.position.x, cone.position.y});
         }
       };
-    append_points(map.red_cones);
     append_points(map.blue_cones);
+    append_points(map.yellow_cones);
     append_points(map.unknown_cones);
 
     struct LocalTangent
@@ -1126,8 +1126,8 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
         ++cone_confidence_count;
       }
     };
-  accumulate_confidence(map.red_cones);
   accumulate_confidence(map.blue_cones);
+  accumulate_confidence(map.yellow_cones);
   accumulate_confidence(map.unknown_cones);
   const double average_cone_confidence = cone_confidence_count == 0
     ? 0.0
@@ -1143,12 +1143,12 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
 
 bool BoundaryDetectorNode::hasSevereColorImbalance(const wuta_msgs::msg::ConeMap & map) const
 {
-  const std::size_t red_count = map.red_cones.size();
-  const std::size_t blue_count = map.blue_cones.size();
-  const std::size_t colored_count = red_count + blue_count;
+  const std::size_t left_count = map.blue_cones.size();
+  const std::size_t right_count = map.yellow_cones.size();
+  const std::size_t colored_count = left_count + right_count;
   if (colored_count < 6) return false;
 
-  const double min_fraction = static_cast<double>(std::min(red_count, blue_count)) /
+  const double min_fraction = static_cast<double>(std::min(left_count, right_count)) /
     static_cast<double>(colored_count);
   return min_fraction < local_pairing_color_imbalance_ratio_;
 }
@@ -1157,7 +1157,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
   const wuta_msgs::msg::ConeMap & map) const
 {
   autoware_msgs::msg::Lane lane;
-  if (!pose_ready_ || map.red_cones.empty() || map.blue_cones.empty()) {
+  if (!pose_ready_ || map.blue_cones.empty() || map.yellow_cones.empty()) {
     return lane;
   }
 
@@ -1166,8 +1166,8 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
     double forward;
     double lateral;
     double cost;
-    std::size_t red_index;
-    std::size_t blue_index;
+    std::size_t left_index;
+    std::size_t right_index;
     double x;
     double y;
     double tangent_x;
@@ -1186,42 +1186,42 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
 
   std::vector<Candidate> pair_candidates;
 
-  for (std::size_t red_index = 0; red_index < map.red_cones.size(); ++red_index) {
-    const auto & red = map.red_cones[red_index];
-    if (!in_window(red)) continue;
+  for (std::size_t left_index = 0; left_index < map.blue_cones.size(); ++left_index) {
+    const auto & left = map.blue_cones[left_index];
+    if (!in_window(left)) continue;
 
-    const auto red_point = Point2d(red.position.x, red.position.y);
-    const double red_forward = forwardProjection(current_pose_, yaw, red_point);
-    const double red_lateral = lateralProjection(current_pose_, yaw, red_point);
+    const auto left_point = Point2d(left.position.x, left.position.y);
+    const double left_forward = forwardProjection(current_pose_, yaw, left_point);
+    const double left_lateral = lateralProjection(current_pose_, yaw, left_point);
 
-    for (std::size_t blue_index = 0; blue_index < map.blue_cones.size(); ++blue_index) {
-      const auto & blue = map.blue_cones[blue_index];
-      if (!in_window(blue)) continue;
+    for (std::size_t right_index = 0; right_index < map.yellow_cones.size(); ++right_index) {
+      const auto & right = map.yellow_cones[right_index];
+      if (!in_window(right)) continue;
 
-      const auto blue_point = Point2d(blue.position.x, blue.position.y);
-      const double blue_forward = forwardProjection(current_pose_, yaw, blue_point);
-      const double blue_lateral = lateralProjection(current_pose_, yaw, blue_point);
-      const double lateral_span = red_lateral - blue_lateral;
+      const auto right_point = Point2d(right.position.x, right.position.y);
+      const double right_forward = forwardProjection(current_pose_, yaw, right_point);
+      const double right_lateral = lateralProjection(current_pose_, yaw, right_point);
+      const double lateral_span = left_lateral - right_lateral;
       if (std::abs(lateral_span) > 7.0) continue;
 
       const double width = planeDistance(
-        red.position.x, red.position.y,
-        blue.position.x, blue.position.y);
+        left.position.x, left.position.y,
+        right.position.x, right.position.y);
       if (width < 2.0 || width > 7.0) continue;
 
-      const double forward_gap = std::abs(blue_forward - red_forward);
+      const double forward_gap = std::abs(right_forward - left_forward);
       if (forward_gap > 6.0) continue;
 
-      const double cx = 0.5 * (red.position.x + blue.position.x);
-      const double cy = 0.5 * (red.position.y + blue.position.y);
+      const double cx = 0.5 * (left.position.x + right.position.x);
+      const double cy = 0.5 * (left.position.y + right.position.y);
       const Point2d center(cx, cy);
       const double center_forward = forwardProjection(current_pose_, yaw, center);
       if (center_forward < -1.0) continue;
 
       const double center_lateral = lateralProjection(current_pose_, yaw, center);
 
-      const double left_x = (red.position.x - blue.position.x) / width;
-      const double left_y = (red.position.y - blue.position.y) / width;
+      const double left_x = (left.position.x - right.position.x) / width;
+      const double left_y = (left.position.y - right.position.y) / width;
       double tangent_x = left_y;
       double tangent_y = -left_x;
       if (tangent_x * std::cos(yaw) + tangent_y * std::sin(yaw) < 0.0) {
@@ -1235,7 +1235,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
         2.0 * forward_gap + std::abs(center_lateral) + std::abs(width - 4.0) +
         side_penalty + 2.0 * (1.0 - heading_alignment);
       pair_candidates.push_back({
-        center_forward, center_lateral, cost, red_index, blue_index, cx, cy,
+        center_forward, center_lateral, cost, left_index, right_index, cx, cy,
         tangent_x, tangent_y});
     }
   }
@@ -1245,13 +1245,13 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
       return lhs.cost < rhs.cost;
     });
 
-  std::vector<bool> used_red(map.red_cones.size(), false);
-  std::vector<bool> used_blue(map.blue_cones.size(), false);
+  std::vector<bool> used_left(map.blue_cones.size(), false);
+  std::vector<bool> used_right(map.yellow_cones.size(), false);
   std::vector<Candidate> candidates;
   for (const auto & candidate : pair_candidates) {
-    if (used_red[candidate.red_index] || used_blue[candidate.blue_index]) continue;
-    used_red[candidate.red_index] = true;
-    used_blue[candidate.blue_index] = true;
+    if (used_left[candidate.left_index] || used_right[candidate.right_index]) continue;
+    used_left[candidate.left_index] = true;
+    used_right[candidate.right_index] = true;
     candidates.push_back(candidate);
   }
 
