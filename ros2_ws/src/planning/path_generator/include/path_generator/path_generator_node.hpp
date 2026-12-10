@@ -2,16 +2,15 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
-#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <autoware_msgs/msg/lane.hpp>
-#include <autoware_msgs/msg/command.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/u_int32.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include <cmath>
-#include <fstream>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -26,8 +25,6 @@ public:
   explicit PathGeneratorNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
 
 private:
-  struct PlannedRow;
-
   struct Anchor
   {
     double x{0.0};
@@ -43,20 +40,17 @@ private:
   void onLocalizationReady(const std_msgs::msg::Bool::SharedPtr msg);
   void onLocalizationConfidence(const std_msgs::msg::Float32::SharedPtr msg);
   void onLapCount(const std_msgs::msg::UInt32::SharedPtr msg);
-  void onChcnavVelocity(const geometry_msgs::msg::TwistStamped::SharedPtr msg);
-  void onControlCommand(const autoware_msgs::msg::Command::SharedPtr msg);
 
   bool resolvePathReference(const std::string & frame, Anchor & reference);
   void transformFixedPath(autoware_msgs::msg::Lane & lane,
-    const Anchor & reference, std::vector<PlannedRow> & rows) const;
+    const Anchor & reference) const;
 
-  autoware_msgs::msg::Lane generateSkidpadPath(std::vector<PlannedRow> & rows) const;
-  autoware_msgs::msg::Lane generateUTurnTestPath(std::vector<PlannedRow> & rows) const;
+  autoware_msgs::msg::Lane generateSkidpadPath() const;
+  autoware_msgs::msg::Lane generateUTurnTestPath() const;
   void appendSegment(
-    autoware_msgs::msg::Lane & lane, std::vector<PlannedRow> & rows,
-    const Anchor & from, const Anchor & to,
-    double v_start, double v_end, const std::string & phase, int lap,
-    double spacing, bool skip_first = false) const;
+    autoware_msgs::msg::Lane & lane, const Anchor & from, const Anchor & to,
+    double v_start, double v_end, double spacing,
+    bool skip_first = false) const;
   autoware_msgs::msg::Lane generateAccelerationPath() const;
   autoware_msgs::msg::Lane generateEbsTestPath() const;
   autoware_msgs::msg::Lane resampleTrackdriveLane(const autoware_msgs::msg::Lane & lane) const;
@@ -73,26 +67,7 @@ private:
   double currentTrackdriveConfidence() const;
   void updateTrackdriveLaunchDistance(const geometry_msgs::msg::PoseStamped & pose);
 
-  struct PlannedRow
-  {
-    std::string phase;
-    int lap{0};
-    double x{0.0};
-    double y{0.0};
-    double yaw{0.0};
-    double velocity{0.0};
-  };
-
-  void ensureRecordFiles();                 // 按当前 mission 打开/切换记录目录
-  void writePlannedRecord(const std::vector<PlannedRow> & rows);
-  void appendDrivenRecord(const geometry_msgs::msg::PoseStamped & pose);
-  void flushRecords();                       // 按 flush 周期落盘
-  void closeRecordFiles();
   std::string missionName() const;
-  std::vector<PlannedRow> plannedRowsFromLane(
-    const autoware_msgs::msg::Lane & lane, const std::string & phase) const;
-  bool openRecordStream(
-    std::ofstream & stream, const std::string & filename, std::size_t & bytes);
 
   void publishVisualization(const autoware_msgs::msg::Lane & lane,
                             float r, float g, float b);
@@ -180,35 +155,6 @@ private:
   double driven_trajectory_max_step_{2.0};
   double driven_trajectory_display_window_m_{0.0};  // 显示窗口，仅保留最近 N 米
 
-  bool record_enabled_{true};
-  std::string record_dir_template_{"wuta_logs/{mission}/{stamp}/trajectory"};
-  std::string record_run_dir_;
-  std::size_t record_segment_{0};
-  std::string record_planned_file_{"planned.csv"};
-  std::string record_driven_file_{"driven.csv"};
-  double record_flush_interval_sec_{1.0};
-  double record_max_mb_{50.0};
-  bool record_attach_stamps_{true};
-
-  std::ofstream planned_stream_;
-  std::ofstream driven_stream_;
-  std::string record_mission_;
-  std::string record_stamp_;
-  std::string record_dir_;
-  std::size_t planned_bytes_{0};
-  std::size_t driven_bytes_{0};
-  int planned_part_{0};
-  int driven_part_{0};
-  rclcpp::Time last_record_flush_;
-  bool trackdrive_planned_written_{false};  // 冻结参考线是否已落盘（每次运行一次）
-
-  double last_speed_mps_{std::nan("")};
-  double last_speed_stamp_{std::nan("")};
-  double last_cmd_speed_{std::nan("")};
-  double last_cmd_angle_{std::nan("")};
-  double last_cmd_throttle_{std::nan("")};
-  double last_cmd_stamp_{std::nan("")};
-
   std::string acceleration_anchor_frame_{"start_pose"};
   Anchor acceleration_entry_{-0.30, 0.0, 0.0};  // 发车坐标
   Anchor acceleration_brake_{75.0, 0.0, 0.0};   // 赛道终点 / 开始制动点
@@ -231,8 +177,6 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr localization_ready_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr localization_confidence_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr lap_count_sub_;
-  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr chcnav_velocity_sub_;
-  rclcpp::Subscription<autoware_msgs::msg::Command>::SharedPtr control_command_sub_;
 
   rclcpp::Publisher<autoware_msgs::msg::Lane>::SharedPtr waypoints_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_pub_;

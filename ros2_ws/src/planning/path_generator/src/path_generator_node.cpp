@@ -1,15 +1,8 @@
 #include "path_generator/path_generator_node.hpp"
-#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <ctime>
-#include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 
 namespace path_generator
@@ -144,16 +137,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
   driven_trajectory_display_window_m_ = declare_parameter(
     "driven_trajectory.display_window_m", driven_trajectory_display_window_m_);
 
-  record_run_dir_ = declare_parameter("record.run_dir", std::string{});
-  record_enabled_ = declare_parameter("record.enabled", record_enabled_);
-  record_dir_template_ = declare_parameter("record.dir", record_dir_template_);
-  record_planned_file_ = declare_parameter("record.planned_file", record_planned_file_);
-  record_driven_file_ = declare_parameter("record.driven_file", record_driven_file_);
-  record_flush_interval_sec_ = declare_parameter(
-    "record.flush_interval_sec", record_flush_interval_sec_);
-  record_max_mb_ = declare_parameter("record.max_mb", record_max_mb_);
-  record_attach_stamps_ = declare_parameter("record.attach_stamps", record_attach_stamps_);
-
   const auto read_frame = [this](const std::string & mission, std::string & frame) {
       frame = declare_parameter<std::string>(mission + ".anchor_frame", frame);
       if (frame != "start_pose" && frame != "map") {
@@ -226,15 +209,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     "/system/lap_count", status_qos,
     std::bind(&PathGeneratorNode::onLapCount, this, std::placeholders::_1));
 
-  if (record_enabled_) {
-    chcnav_velocity_sub_ = create_subscription<geometry_msgs::msg::TwistStamped>(
-      "/chcnav/velocity", 10,
-      std::bind(&PathGeneratorNode::onChcnavVelocity, this, std::placeholders::_1));
-    control_command_sub_ = create_subscription<autoware_msgs::msg::Command>(
-      "/control/command", 10,
-      std::bind(&PathGeneratorNode::onControlCommand, this, std::placeholders::_1));
-  }
-
   waypoints_pub_ = create_publisher<autoware_msgs::msg::Lane>("/planning/final_waypoints", 10);
 
   viz_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -268,7 +242,6 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
   pose_ready_ = true;
   last_pose_received_at_ = now();
   updateTrackdriveLaunchDistance(*msg);
-  appendDrivenRecord(*msg);
 
   geometry_msgs::msg::Point pt;
   pt.x = msg->pose.position.x;
@@ -405,12 +378,6 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     last_trackdrive_lane_ready_ = false;
     global_trackdrive_lane_ready_ = false;
     global_progress_ready_ = false;
-    trackdrive_planned_written_ = false;
-    closeRecordFiles();  // 赛项切换：结束上一赛项的记录，下一帧按新赛项另开目录
-  }
-
-  if (system_state_ == State::FINISH) {
-    closeRecordFiles();
   }
 
   if (!trackdriveStateActive()) return;
@@ -419,12 +386,10 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     if (!skidpad_path_ready_) {
       Anchor reference;
       if (!resolvePathReference(skidpad_anchor_frame_, reference)) return;
-      std::vector<PlannedRow> planned_rows;
       skidpad_path_ = skidpad_u_turn_enabled_
-        ? generateUTurnTestPath(planned_rows) : generateSkidpadPath(planned_rows);
-      transformFixedPath(skidpad_path_, reference, planned_rows);
+        ? generateUTurnTestPath() : generateSkidpadPath();
+      transformFixedPath(skidpad_path_, reference);
       skidpad_path_ready_ = true;
-      writePlannedRecord(planned_rows);
     }
     auto lane = skidpad_path_;
     lane.header.stamp    = now();
@@ -467,10 +432,8 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
         reference.yaw = yaw;
       }
       acceleration_path_ = generateAccelerationPath();
-      auto rows = plannedRowsFromLane(acceleration_path_, "run");
-      transformFixedPath(acceleration_path_, reference, rows);
+      transformFixedPath(acceleration_path_, reference);
       acceleration_path_ready_ = true;
-      writePlannedRecord(rows);
     }
     auto lane = acceleration_path_;
     lane.header.stamp    = now();
@@ -482,10 +445,8 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
       Anchor reference;
       if (!resolvePathReference(ebs_anchor_frame_, reference)) return;
       ebs_path_ = generateEbsTestPath();
-      auto rows = plannedRowsFromLane(ebs_path_, "run");
-      transformFixedPath(ebs_path_, reference, rows);
+      transformFixedPath(ebs_path_, reference);
       ebs_path_ready_ = true;
-      writePlannedRecord(rows);
     }
     auto lane = ebs_path_;
     lane.header.stamp    = now();
@@ -520,10 +481,6 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
   if (global_centerline_ready_ || closed_map_lane) {
     global_trackdrive_lane_ = *msg;
     global_trackdrive_lane_ready_ = msg->waypoints.size() >= 3;
-    if (global_trackdrive_lane_ready_ && !trackdrive_planned_written_) {
-      writePlannedRecord(plannedRowsFromLane(global_trackdrive_lane_, "reference"));
-      trackdrive_planned_written_ = true;
-    }
     if (global_trackdrive_lane_ready_ && pose_ready_) {
       publishGlobalTrackdriveHorizon();
     }
@@ -918,278 +875,9 @@ std::string PathGeneratorNode::missionName() const
   }
 }
 
-std::vector<PathGeneratorNode::PlannedRow> PathGeneratorNode::plannedRowsFromLane(
-  const autoware_msgs::msg::Lane & lane, const std::string & phase) const
-{
-  std::vector<PlannedRow> rows;
-  rows.reserve(lane.waypoints.size());
-  for (const auto & wp : lane.waypoints) {
-    rows.push_back({phase, 0, wp.pose.pose.position.x, wp.pose.pose.position.y,
-      yawFromQuaternion(wp.pose.pose.orientation), wp.twist.twist.linear.x});
-  }
-  return rows;
-}
-
-bool PathGeneratorNode::openRecordStream(
-  std::ofstream & stream, const std::string & filename, std::size_t & bytes)
-{
-  stream.open(std::filesystem::path(record_dir_) / filename,
-    std::ios::out | std::ios::trunc);
-  if (!stream.is_open()) {
-    RCLCPP_ERROR(get_logger(), "Unable to open record file: %s", filename.c_str());
-    return false;
-  }
-  bytes = 0;
-  return true;
-}
-
-void PathGeneratorNode::ensureRecordFiles()
-{
-  if (!record_enabled_) return;
-
-  const std::string mission = missionName();
-  if (record_mission_ == mission &&
-      (planned_stream_.is_open() || driven_stream_.is_open()))
-  {
-    return;  // 当前赛项的记录文件已就绪
-  }
-
-  closeRecordFiles();
-  record_mission_ = mission;
-
-  const std::time_t now_t = std::time(nullptr);
-  std::tm tm_buf{};
-  localtime_r(&now_t, &tm_buf);
-  std::ostringstream stamp;
-  stamp << std::put_time(&tm_buf, "%Y%m%d_%H%M%S");
-  record_stamp_ = stamp.str();
-
-  const auto replace_all = [](std::string text, const std::string & from,
-                                const std::string & to) {
-      for (std::size_t pos = text.find(from); pos != std::string::npos;
-           pos = text.find(from, pos + to.size()))
-      {
-        text.replace(pos, from.size(), to);
-      }
-      return text;
-    };
-  std::string dir = replace_all(record_dir_template_, "{mission}", mission);
-  dir = replace_all(dir, "{stamp}", record_stamp_);
-
-  std::filesystem::path path(dir);
-  if (!record_run_dir_.empty()) {
-    path = std::filesystem::path(record_run_dir_) / "trajectory";
-    if (record_segment_ > 0) {
-      path /= "segments";
-      path /= mission;
-      path /= record_stamp_ + "_" + std::to_string(record_segment_);
-    }
-  } else if (path.is_relative()) {
-    try {
-      auto root = std::filesystem::path(
-        ament_index_cpp::get_package_share_directory("path_generator"));
-      while (!root.empty() && root != root.root_path() &&
-             !std::filesystem::exists(root / "WUTA-FSD" / "ros2_ws")) {
-        root = root.parent_path();
-      }
-      if (root.empty() || root == root.root_path()) {
-        throw std::runtime_error("Cannot find project root; set record.run_dir or absolute record.dir");
-      }
-      path = root / path;
-    } catch (const std::exception & exception) {
-      RCLCPP_ERROR(get_logger(), "Cannot resolve record directory: %s", exception.what());
-      record_mission_.clear();
-      return;
-    }
-  }
-  std::error_code error;
-  const bool planned_exists = std::filesystem::exists(path / record_planned_file_, error);
-  if (!error) {
-    const bool driven_exists = std::filesystem::exists(path / record_driven_file_, error);
-    if (planned_exists || driven_exists) {
-      path /= "segments";
-      path /= mission;
-      path /= record_stamp_ + "_" + std::to_string(record_segment_);
-    }
-  }
-  if (error) {
-    RCLCPP_ERROR(get_logger(), "Unable to inspect record dir %s: %s",
-      path.c_str(), error.message().c_str());
-    record_mission_.clear();
-    return;
-  }
-  std::filesystem::create_directories(path, error);
-  if (error) {
-    RCLCPP_ERROR(get_logger(), "Unable to create record dir %s: %s",
-      path.c_str(), error.message().c_str());
-    record_mission_.clear();
-    return;
-  }
-  record_dir_ = path.string();
-  ++record_segment_;
-  planned_part_ = 0;
-  driven_part_ = 0;
-
-  if (openRecordStream(planned_stream_, record_planned_file_, planned_bytes_)) {
-    planned_stream_ << "index,phase,lap,x_m,y_m,yaw_rad,target_speed_mps\n";
-    planned_stream_.flush();
-  }
-  if (openRecordStream(driven_stream_, record_driven_file_, driven_bytes_)) {
-    driven_stream_
-      << "t_sec,x_m,y_m,z_m,yaw_rad,speed_mps,cmd_speed_mps,cmd_angle_deg,cmd_throttle_brake";
-    if (record_attach_stamps_) {
-      driven_stream_ << ",speed_t_sec,cmd_t_sec";
-    }
-    driven_stream_ << '\n';
-    driven_stream_.flush();
-  }
-  RCLCPP_INFO(get_logger(), "Recording %s to %s", mission.c_str(), record_dir_.c_str());
-}
-
-void PathGeneratorNode::writePlannedRecord(const std::vector<PlannedRow> & rows)
-{
-  if (!record_enabled_ || rows.empty()) return;
-  ensureRecordFiles();
-  if (!planned_stream_.is_open()) return;
-
-  planned_stream_ << std::fixed << std::setprecision(6);
-  for (std::size_t index = 0; index < rows.size(); ++index) {
-    const auto & row = rows[index];
-    planned_stream_ << index << ',' << row.phase << ',' << row.lap << ','
-                    << row.x << ',' << row.y << ',' << row.yaw << ',' << row.velocity << '\n';
-  }
-  planned_stream_.flush();
-  const std::streamoff planned_pos = planned_stream_.tellp();
-  planned_bytes_ = planned_pos > 0 ? static_cast<std::size_t>(planned_pos) : 0;
-}
-
-void PathGeneratorNode::appendDrivenRecord(const geometry_msgs::msg::PoseStamped & pose)
-{
-  if (!record_enabled_) return;
-  ensureRecordFiles();
-  if (!driven_stream_.is_open()) return;
-
-  const auto & stamp = pose.header.stamp;
-  const double t = (stamp.sec == 0 && stamp.nanosec == 0)
-    ? now().seconds()
-    : static_cast<double>(stamp.sec) + static_cast<double>(stamp.nanosec) * 1e-9;
-  const auto & position = pose.pose.position;
-
-  driven_stream_ << std::fixed << std::setprecision(6)
-                 << t << ',' << position.x << ',' << position.y << ',' << position.z
-                 << ',' << yawFromPose(pose) << ',';
-  const auto write_value = [this](double value) {
-      if (std::isfinite(value)) {
-        driven_stream_ << std::fixed << std::setprecision(6) << value;
-      } else {
-        driven_stream_ << "nan";
-      }
-    };
-  write_value(last_speed_mps_);       driven_stream_ << ',';
-  write_value(last_cmd_speed_);       driven_stream_ << ',';
-  write_value(last_cmd_angle_);       driven_stream_ << ',';
-  write_value(last_cmd_throttle_);
-  if (record_attach_stamps_) {
-    driven_stream_ << ',';
-    write_value(last_speed_stamp_);   driven_stream_ << ',';
-    write_value(last_cmd_stamp_);
-  }
-  driven_stream_ << '\n';
-  const std::streamoff driven_pos = driven_stream_.tellp();
-  driven_bytes_ = driven_pos > 0 ? static_cast<std::size_t>(driven_pos) : 0;
-
-  flushRecords();
-}
-
-void PathGeneratorNode::flushRecords()
-{
-  if (!record_enabled_) return;
-
-  const rclcpp::Time now_t = now();
-  if (last_record_flush_.nanoseconds() != 0 &&
-      (now_t - last_record_flush_).seconds() < std::max(0.1, record_flush_interval_sec_))
-  {
-    return;
-  }
-  last_record_flush_ = now_t;
-
-  const std::size_t max_bytes = static_cast<std::size_t>(
-    std::max(1.0, record_max_mb_) * 1024.0 * 1024.0);
-  const auto rotate_filename = [](const std::string & base, int part) {
-      const std::filesystem::path path(base);
-      return path.stem().string() + "_part" + std::to_string(part) +
-             path.extension().string();
-    };
-
-  if (planned_stream_.is_open()) {
-    planned_stream_.flush();
-    if (planned_bytes_ >= max_bytes) {
-      planned_stream_.close();
-      ++planned_part_;
-      if (openRecordStream(
-          planned_stream_, rotate_filename(record_planned_file_, planned_part_), planned_bytes_))
-      {
-        planned_stream_ << "index,phase,lap,x_m,y_m,yaw_rad,target_speed_mps\n";
-        planned_stream_.flush();
-      }
-    }
-  }
-  if (driven_stream_.is_open()) {
-    driven_stream_.flush();
-    if (driven_bytes_ >= max_bytes) {
-      driven_stream_.close();
-      ++driven_part_;
-      if (openRecordStream(
-          driven_stream_, rotate_filename(record_driven_file_, driven_part_), driven_bytes_))
-      {
-        driven_stream_
-          << "t_sec,x_m,y_m,z_m,yaw_rad,speed_mps,cmd_speed_mps,cmd_angle_deg,cmd_throttle_brake";
-        if (record_attach_stamps_) {
-          driven_stream_ << ",speed_t_sec,cmd_t_sec";
-        }
-        driven_stream_ << '\n';
-        driven_stream_.flush();
-      }
-    }
-  }
-}
-
-void PathGeneratorNode::closeRecordFiles()
-{
-  if (planned_stream_.is_open()) {
-    planned_stream_.flush();
-    planned_stream_.close();
-  }
-  if (driven_stream_.is_open()) {
-    driven_stream_.flush();
-    driven_stream_.close();
-  }
-  record_mission_.clear();
-}
-
-void PathGeneratorNode::onChcnavVelocity(const geometry_msgs::msg::TwistStamped::SharedPtr msg)
-{
-  last_speed_mps_ = std::hypot(msg->twist.linear.x, msg->twist.linear.y);
-  const auto & stamp = msg->header.stamp;
-  last_speed_stamp_ = static_cast<double>(stamp.sec) +
-    static_cast<double>(stamp.nanosec) * 1e-9;
-}
-
-void PathGeneratorNode::onControlCommand(const autoware_msgs::msg::Command::SharedPtr msg)
-{
-  last_cmd_speed_ = msg->speed;
-  last_cmd_angle_ = msg->angle;
-  last_cmd_throttle_ = msg->throttle_brake;
-  const auto & stamp = msg->header.stamp;
-  last_cmd_stamp_ = static_cast<double>(stamp.sec) +
-    static_cast<double>(stamp.nanosec) * 1e-9;
-}
-
-autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath(
-  std::vector<PlannedRow> & rows) const
+autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath() const
 {
   autoware_msgs::msg::Lane lane;
-  rows.clear();
   const double c = std::cos(skidpad_entry_.yaw);
   const double s = std::sin(skidpad_entry_.yaw);
   const auto to_map = [this, c, s](double x, double y, double yaw) {
@@ -1203,7 +891,7 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath(
   const Anchor turn_end = to_map(length, 2.0*radius, M_PI);
   const Anchor brake = to_map(skidpad_u_turn_brake_distance_, 2.0*radius, M_PI);
   const Anchor stop = to_map(0.0, 2.0*radius, M_PI);
-  appendSegment(lane, rows, skidpad_entry_, turn_start, speed, speed, "u_outbound", 0,
+  appendSegment(lane, skidpad_entry_, turn_start, speed, speed,
     skidpad_path_spacing_);
 
   const int arc_segments = std::max(8,
@@ -1220,12 +908,9 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath(
     wp.pose.pose.orientation.w = std::cos(point.yaw*0.5);
     wp.twist.twist.linear.x = speed;
     lane.waypoints.push_back(wp);
-    rows.push_back({"u_left_turn", 0, point.x, point.y, point.yaw, speed});
   }
-  appendSegment(lane, rows, turn_end, brake, speed, speed, "u_return", 0, true,
-    skidpad_path_spacing_);
-  appendSegment(lane, rows, brake, stop, speed, 0.0, "u_brake", 0, true,
-    skidpad_path_spacing_);
+  appendSegment(lane, turn_end, brake, speed, speed, skidpad_path_spacing_, true);
+  appendSegment(lane, brake, stop, speed, 0.0, skidpad_path_spacing_, true);
   RCLCPP_INFO(get_logger(),
     "Fixed left U-turn test: straight=%.2fm radius=%.2fm speed=%.2fm/s "
     "stop=(%.2f, %.2f), %zu waypoints", length, radius, speed,
@@ -1233,11 +918,9 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateUTurnTestPath(
   return lane;
 }
 
-autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
-  std::vector<PlannedRow> & rows) const
+autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath() const
 {
   autoware_msgs::msg::Lane lane;
-  rows.clear();
 
   const double c = std::cos(skidpad_crossing_.yaw);
   const double s = std::sin(skidpad_crossing_.yaw);
@@ -1251,30 +934,27 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
     wp.pose.pose.orientation.w = std::cos(yaw * 0.5);
   };
 
-  const auto append_waypoint = [&lane, &rows, &to_map, this](
-    double local_x, double local_y, double local_yaw, double velocity,
-    const std::string & phase, int lap) {
+  const auto append_waypoint = [&lane, &to_map](
+    double local_x, double local_y, double local_yaw, double velocity) {
       autoware_msgs::msg::Waypoint wp;
       to_map(local_x, local_y, local_yaw, wp);
       wp.twist.twist.linear.x = velocity;
       lane.waypoints.push_back(wp);
-      rows.push_back({phase, lap, wp.pose.pose.position.x, wp.pose.pose.position.y,
-        skidpad_crossing_.yaw + local_yaw, velocity});
     };
 
   const int circle_points = std::max(8, skidpad_points_);
   const double d_theta = 2.0 * M_PI / circle_points;
 
-  appendSegment(lane, rows, skidpad_entry_, skidpad_crossing_,
-    skidpad_velocity_, skidpad_velocity_, "entry", 0, skidpad_path_spacing_);
+  appendSegment(lane, skidpad_entry_, skidpad_crossing_,
+    skidpad_velocity_, skidpad_velocity_, skidpad_path_spacing_);
 
   for (int lap = 0; lap < 2; ++lap) {
     for (int i = 1; i <= circle_points; ++i) {
       const double theta = M_PI_2 - i * d_theta;  // 顺时针，起点为交叉点
       append_waypoint(skidpad_radius_ * std::cos(theta),
         -skidpad_radius_ + skidpad_radius_ * std::sin(theta),
-        std::atan2(-std::cos(theta), std::sin(theta)), skidpad_velocity_,
-        "right_circle", lap + 1);
+        std::atan2(-std::cos(theta), std::sin(theta)),
+        skidpad_velocity_);
     }
   }
 
@@ -1283,15 +963,15 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
       const double theta = -M_PI_2 + i * d_theta;  // 逆时针
       append_waypoint(skidpad_radius_ * std::cos(theta),
         skidpad_radius_ + skidpad_radius_ * std::sin(theta),
-        std::atan2(std::cos(theta), -std::sin(theta)), skidpad_velocity_,
-        "left_circle", lap + 3);
+        std::atan2(std::cos(theta), -std::sin(theta)),
+        skidpad_velocity_);
     }
   }
 
-  appendSegment(lane, rows, skidpad_crossing_, skidpad_brake_,
-    skidpad_velocity_, skidpad_velocity_, "exit", 0, true, skidpad_path_spacing_);
-  appendSegment(lane, rows, skidpad_brake_, skidpad_stop_,
-    skidpad_velocity_, 0.0, "exit", 0, true, skidpad_path_spacing_);
+  appendSegment(lane, skidpad_crossing_, skidpad_brake_,
+    skidpad_velocity_, skidpad_velocity_, skidpad_path_spacing_, true);
+  appendSegment(lane, skidpad_brake_, skidpad_stop_,
+    skidpad_velocity_, 0.0, skidpad_path_spacing_, true);
 
   RCLCPP_INFO(get_logger(),
     "Fixed skidpad path generated: entry->crossing, right lap 1/2, left lap 3/4, "
@@ -1300,10 +980,8 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateSkidpadPath(
 }
 
 void PathGeneratorNode::appendSegment(
-  autoware_msgs::msg::Lane & lane, std::vector<PlannedRow> & rows,
-  const Anchor & from, const Anchor & to,
-  double v_start, double v_end, const std::string & phase, int lap,
-  double spacing, bool skip_first) const
+  autoware_msgs::msg::Lane & lane, const Anchor & from, const Anchor & to,
+  double v_start, double v_end, double spacing, bool skip_first) const
 {
   const double dx = to.x - from.x;
   const double dy = to.y - from.y;
@@ -1324,8 +1002,9 @@ void PathGeneratorNode::appendSegment(
       std::abs(yaw_delta(heading, to.yaw)) > kYawTolerance)
   {
     RCLCPP_WARN(get_logger(),
-      "'%s' 锚点朝向与线段方向不一致：heading=%.3f rad, from.yaw=%.3f, to.yaw=%.3f（以线段方向为准）",
-      phase.c_str(), heading, from.yaw, to.yaw);
+      "锚点朝向与线段方向不一致：heading=%.3f rad, from=(%.2f, %.2f, yaw=%.3f), "
+      "to=(%.2f, %.2f, yaw=%.3f)（以线段方向为准）",
+      heading, from.x, from.y, from.yaw, to.x, to.y, to.yaw);
   }
 
   const int segments = std::max(1, static_cast<int>(std::ceil(length / spacing)));
@@ -1342,8 +1021,6 @@ void PathGeneratorNode::appendSegment(
     wp.pose.pose.orientation.w = std::cos(heading * 0.5);
     wp.twist.twist.linear.x = std::sqrt(std::max(0.0, v_sq));
     lane.waypoints.push_back(wp);
-    rows.push_back({phase, lap, wp.pose.pose.position.x, wp.pose.pose.position.y,
-      heading, wp.twist.twist.linear.x});
   }
 }
 
@@ -1370,7 +1047,7 @@ bool PathGeneratorNode::resolvePathReference(const std::string & frame, Anchor &
 }
 
 void PathGeneratorNode::transformFixedPath(autoware_msgs::msg::Lane & lane,
-  const Anchor & reference, std::vector<PlannedRow> & rows) const
+  const Anchor & reference) const
 {
   const double c = std::cos(reference.yaw);
   const double s = std::sin(reference.yaw);
@@ -1386,14 +1063,6 @@ void PathGeneratorNode::transformFixedPath(autoware_msgs::msg::Lane & lane,
     pose.orientation.z = std::sin(yaw*0.5);
     pose.orientation.w = std::cos(yaw*0.5);
   }
-  for (auto & row : rows) {
-    const double x = row.x;
-    const double y = row.y;
-    row.x = reference.x + c*x - s*y;
-    row.y = reference.y + s*x + c*y;
-    row.yaw = std::atan2(std::sin(row.yaw + reference.yaw),
-      std::cos(row.yaw + reference.yaw));
-  }
   RCLCPP_INFO(get_logger(),
     "Fixed %s path anchored: reference=(%.3f, %.3f, yaw=%.3f rad), %zu map waypoints",
     missionName().c_str(), reference.x, reference.y, reference.yaw, lane.waypoints.size());
@@ -1402,14 +1071,13 @@ void PathGeneratorNode::transformFixedPath(autoware_msgs::msg::Lane & lane,
 autoware_msgs::msg::Lane PathGeneratorNode::generateAccelerationPath() const
 {
   autoware_msgs::msg::Lane lane;
-  std::vector<PlannedRow> rows;
   const Anchor & entry = acceleration_entry_;
   const Anchor & brake = acceleration_brake_;
   const Anchor & stop = acceleration_stop_;
-  appendSegment(lane, rows, entry, brake,
-    acceleration_velocity_, acceleration_velocity_, "run", 0, acceleration_path_spacing_);
-  appendSegment(lane, rows, brake, stop,
-    acceleration_velocity_, 0.0, "run", 0, true, acceleration_path_spacing_);
+  appendSegment(lane, entry, brake,
+    acceleration_velocity_, acceleration_velocity_, acceleration_path_spacing_);
+  appendSegment(lane, brake, stop,
+    acceleration_velocity_, 0.0, acceleration_path_spacing_, true);
 
   RCLCPP_INFO(get_logger(),
     "Acceleration path generated in %s coordinates: "
@@ -1422,11 +1090,10 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateAccelerationPath() const
 autoware_msgs::msg::Lane PathGeneratorNode::generateEbsTestPath() const
 {
   autoware_msgs::msg::Lane lane;
-  std::vector<PlannedRow> rows;
-  appendSegment(lane, rows, ebs_entry_, ebs_brake_,
-    ebs_velocity_, ebs_velocity_, "run", 0, ebs_path_spacing_);
-  appendSegment(lane, rows, ebs_brake_, ebs_stop_,
-    ebs_velocity_, 0.0, "run", 0, true, ebs_path_spacing_);
+  appendSegment(lane, ebs_entry_, ebs_brake_,
+    ebs_velocity_, ebs_velocity_, ebs_path_spacing_);
+  appendSegment(lane, ebs_brake_, ebs_stop_,
+    ebs_velocity_, 0.0, ebs_path_spacing_, true);
 
   RCLCPP_INFO(get_logger(),
     "Fixed EBS path generated: entry=(%.2f, %.2f) brake=(%.2f, %.2f) stop=(%.2f, %.2f) (%zu waypoints)",

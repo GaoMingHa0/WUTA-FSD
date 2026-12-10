@@ -9,19 +9,6 @@ path_generator_node:
       max_step: 2.0             # m，单帧最大跳变（仅 RViz）
       display_window_m: 0.0     # m，仅保留最近该长度的历史
 
-    # ==================== 轨迹/路径记录（落盘） ====================
-    # 每次运行一个目录：{mission}/{stamp}/planned.csv + driven.csv
-    # {stamp} 为秒级本地时间 YYYYmmdd_HHMMSS；分段追加 _<序号>。
-    record:
-      enabled: true
-      run_dir: ""  # 启动入口传入的绝对运行目录，轨迹写入 trajectory/
-      dir: wuta_logs/{mission}/{stamp}/trajectory  # 独立启动时相对项目根目录解析
-      planned_file: planned.csv   # 规划轨迹逐点（含 phase/lap/target_speed）
-      driven_file: driven.csv     # 实际位姿 + 车速 + 控制指令
-      flush_interval_sec: 1.0     # s，落盘刷新周期
-      max_mb: 50.0                # MB，单文件超过则分卷
-      attach_stamps: true         # 是否附加车速/指令的源时间戳（判断滞后）
-
     # ==================== 地图原点（坐标系锚点） ====================
     # map 坐标原点声明；本项不执行坐标变换。固定路径赛项可选 start_pose 参考系。
     map_origin:

@@ -321,7 +321,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 ### 2.10 `path_generator`
 
-**职责**：把"中心线/固定几何"变成"每点带目标速度的航点"，并做赛项分发与速度规划。
+**职责**：把"中心线/固定几何"变成"每点带目标速度的航点"，并做赛项分发与速度规划。轨迹记录已迁至 `system/wuta_logger`，本节点不再订阅 `/chcnav/velocity`、`/control/command` 或写 CSV。
 
 | 方向 | 话题 | 说明 |
 | --- | --- | --- |
@@ -332,7 +332,6 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | 订阅 | `/planning/path_confidence` | latched，映射速度帽 |
 | 订阅 | `/system/localization_ready` + `/system/localization_confidence` | 门控与降速 |
 | 订阅 | `/system/lap_count` | 第 2/3 圈限速切换 |
-| 订阅（仅记录） | `/chcnav/velocity`、`/control/command` | 写 `driven.csv` |
 | 发布 | `/planning/final_waypoints` | `Lane` |
 | 发布 | `/planning/final_waypoints_viz`、`/planning/driven_trajectory_viz` | `MarkerArray` |
 
