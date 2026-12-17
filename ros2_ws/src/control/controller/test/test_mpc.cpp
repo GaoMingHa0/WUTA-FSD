@@ -162,6 +162,33 @@ int main() {
   check(ref.states.empty() && ref.status.find("curvature") != std::string::npos,
         "retain current-curvature protection");
 
+  // Signed curvature passthrough: left positive, right negative, zero falls back.
+  std::vector<MpcPathPoint> kappa_path;
+  for (int i = 0; i <= 20; ++i)
+    kappa_path.push_back({i * 0.5, 0, 2, 0.1});
+  builder.setPath(kappa_path, false);
+  builder.reset();
+  x << 0, 0, 0, 0, 2;
+  ref = builder.build(x);
+  check(!ref.inputs.empty() && ref.inputs[0][0] > 0 && ref.states[1][3] > 0,
+        "left kappa passthrough");
+  for (auto &p : kappa_path)
+    p.kappa = -0.1;
+  builder.setPath(kappa_path, false);
+  builder.reset();
+  x << 0, 0, 0, 0, 2;
+  ref = builder.build(x);
+  check(!ref.inputs.empty() && ref.inputs[0][0] < 0 && ref.states[1][3] < 0,
+        "right kappa passthrough");
+  for (auto &p : kappa_path)
+    p.kappa = 0.0;
+  builder.setPath(kappa_path, false);
+  builder.reset();
+  x << 0, 0, 0, 0, 2;
+  ref = builder.build(x);
+  check(!ref.inputs.empty() && std::abs(ref.inputs[0][0]) < 1e-9,
+        "zero kappa falls back to differential curvature");
+
   // Receding-horizon circle tracking with the production solver budget.
   MpcConfig realtime;
   MPC realtime_mpc(realtime);

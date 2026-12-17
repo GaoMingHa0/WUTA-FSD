@@ -1,6 +1,6 @@
 # 当前默认：五维 LTV-MPC
 
-正常驾驶固定使用 MPC，已移除 MPC / Pure Pursuit 控制算法切换入口。
+正常驾驶固定使用 MPC，不再提供其他控制算法或切换入口。
 车检、制动台架、任务使能与急停入口保留原流程。MPC 失败不回放旧驱动请求。
 
 ## 状态、模型和代价
@@ -51,7 +51,7 @@
 `vehicle` / `control` 参数。`rear_length: 0.807` 是轴距一半的初始化值，**需要实测质心位置**。
 速度默认按车体坐标解释；源数据若已在 map 中，设置 `mpc.velocity_in_map_frame: true`。
 
-MPC 转角直接转换为 Command 的度数，不再经过 Pure Pursuit 或额外转向/速度平滑。
+MPC 转角直接转换为 Command 的度数，不再经过额外转向/速度平滑。
 ax 按控制周期累计成纵向速度请求，并以 `mpc.actuation.speed_error_limit` 限制相对实测速度的偏差；
 再换算为速度大小，由现有各赛项速度 PID 转为驱动/制动开度。首拍 PID 只初始化时间。
 这里累计的是**请求加速度**，还没有执行器标定的加速度闭环，模型预测不等于实车实际加速度。
@@ -113,6 +113,6 @@ python3 src/control/controller/test/ros_mpc_sim_smoke.py
 
 ## 控制模式
 
-正常驾驶固定运行 MPC；GUI 和命令行不再提供 MPC / Pure Pursuit 选择，
+正常驾驶固定运行 MPC；GUI 和命令行不再提供控制算法选择，
 控制器不再声明 `mpc.enabled` 参数。车检、制动台架、任务使能和急停仍走原流程。
 纵向执行仍由速度 PID 将 MPC 的速度请求转为驱动或制动开度。

@@ -36,7 +36,7 @@
   三模式：trackdrive / skidpad / acceleration
 
 控制层
-  Lane + pose ──→ controller(Pure Pursuit) ──→ Command → VCU
+  Lane + pose ──→ controller(MPC) ──→ Command → VCU
 
 系统管理
   mission_manager：唯一状态机发布者，IDLE→READY→EXPLORE→…→FINISH
@@ -72,7 +72,7 @@ WUTA-FSD/
 │       │   ├── boundary_detector/   # Delaunay三角剖分中心线提取
 │       │   └── path_generator/      # 三模式路径生成
 │       ├── control/
-│       │   └── controller/          # Pure Pursuit横纵向控制
+│       │   └── controller/          # LTV-MPC横向 + PID纵向控制
 │       └── system/
 │           ├── can_interface/       # CAN 链路节点（0x210 保活发送 / 0x301 上线心跳 / 0x501 状态解析，SocketCAN）
 │           └── mission_manager/     # 任务状态机

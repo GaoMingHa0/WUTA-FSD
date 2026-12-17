@@ -21,7 +21,7 @@
 | 建图 | `cone_map_builder` | 多帧锥桶 → 全局锥桶地图（含颜色投票与闭环判定） |
 | 规划 | `boundary_detector` | 锥桶地图 → 赛道中心线 + 路径置信度 |
 | 规划 | `path_generator` | 中心线 + 赛项配置 → 带目标速度的最终航点 |
-| 控制 | `controller` | 航点 → Pure Pursuit 转角 + PID 纵向 → `Command` |
+| 控制 | `controller` | 航点 → LTV-MPC 转角/加速度请求 + PID 纵向 → `Command` |
 | 系统 | `mission_manager` | 全局状态机、圈数、地图质量门、自检与急停 |
 | 系统 | `can_interface` | ROS ↔ CAN 双向桥（VCU 模式、RES 发车/急停、控制帧） |
 | 公共 | `wuta_msgs` / `autoware_msgs` | 自定义消息（`MissionState`、`ConeMap`、`Command`、`Lane`…） |
@@ -303,7 +303,7 @@ IDLE(0) ──► READY(1) ──GO──► EXPLORE(3) ──地图闭环──
 
 **三套几何策略（按"信息完整度"降级）**
 
-1. **局部配对（online）**：在 `lookahead_distance = 15 m` 内取蓝/黄锥桶做左右配对，取中点连成中心线。15 m 这个值有明确约束：要大于控制器高速前视（7 m/s × 2.0 s = 14 m），又不能大到把发卡弯另一侧的锥桶拉进来。
+1. **局部配对（online）**：在 `pairing_distance = 15 m` 内取蓝/黄锥桶做左右配对，取中点连成中心线。15 m 这个值要覆盖 MPC 8 m 匹配窗与本车当前速度下约 0.5 s 的路径，且不能跨过发卡弯对侧锥桶。全局中心线冻结时不再单独平滑，统一由 `path_generator` 重采样后做一次。
 2. **全局配对（frozen）**：地图闭环后按环路拓扑配对，宽度门限 `1.5 ~ 7.5 m`，去重 `0.75 m`；若颜色标签有误导致闭合失败，退回**几何配对**——用每个锥桶的局部切线方向筛"横向配对"（`global_geometry_neighbor_count = 8`、`neighbor_distance = 5.0`、`max_tangent_alignment = 0.45`）。
 3. **直线加速专用拟合**：`acceleration` 段，蓝左黄右各拟合一条直线（`inlier_distance = 0.25`、`min_inlier_ratio = 0.65`、`min_span = 4.0`、宽 `1.5~7.5`、与车头夹角 ≤ 0.60 rad、两线平行度 ≤ 0.14 rad），稳定 `3` 帧才输出。这条拟合结果**同时被 `path_generator` 借去当"直线方向锚"**。
 
@@ -327,13 +327,13 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | --- | --- | --- |
 | 订阅 | `/system/mission_state` | 赛项分发（10 Hz 驱动非循迹赛项重发） |
 | 订阅 | `/planning/centerline` | 循迹中心线（`onCenterline` 直接转发） |
-| 订阅 | `/localization/pose` | 前视起点 |
+| 订阅 | `/localization/pose` | 局部地平线进度推进与切片起点 |
 | 订阅 | `/planning/global_centerline_ready` | latched |
 | 订阅 | `/planning/path_confidence` | latched，映射速度帽 |
 | 订阅 | `/system/localization_ready` + `/system/localization_confidence` | 门控与降速 |
 | 订阅 | `/system/lap_count` | 第 2/3 圈限速切换 |
-| 发布 | `/planning/final_waypoints` | `Lane` |
-| 发布 | `/planning/final_waypoints_viz`、`/planning/driven_trajectory_viz` | `MarkerArray` |
+| 发布 | `/planning/final_waypoints` | `Lane`，`linear.x` 为目标速度、`angular.z` 为有符号曲率 κ |
+| 发布 | `/planning/driven_trajectory_viz` | `MarkerArray`（最终路径统一由控制侧 `/control/target_viz` 绘制） |
 
 <!--editor-kit-table-meta=%7B%22version%22%3A1%2C%22cells%22%3A%5B%7B%22row%22%3A2%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E5%BE%AA%E8%BF%B9%E4%B8%AD%E5%BF%83%E7%BA%BF%EF%BC%88%22%7D%2C%7B%22insert%22%3A%22onCenterline%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E7%9B%B4%E6%8E%A5%E8%BD%AC%E5%8F%91%EF%BC%89%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A6%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%2Fsystem%2Flocalization_ready%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%2B%20%22%7D%2C%7B%22insert%22%3A%22%2Fsystem%2Flocalization_confidence%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A8%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E5%86%99%20%22%7D%2C%7B%22insert%22%3A%22driven.csv%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%5D%7D-->
 
@@ -341,15 +341,15 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 | 赛项 | 路径来源 | 发布节奏 | 速度 |
 | --- | --- | --- | --- |
-| `TRACKDRIVE` | 全局冻结中心线的局部前视（`horizon_distance = 40 m`，有界搜索 24 点） | `publish_period_sec = 0.10` | 探索圈 1.0~1.5 m/s（a=4.0）；比赛圈 1.5 m/s（a=6.0），`min_velocity = 1.0` |
-| `SKIDPAD` | 固定八字几何（半径 9.125、每圈 72 点、交叉点 x=15、y=0）或 U-turn 测试替身 | 随 mission_state（10 Hz）重发 | 1.5 m/s |
-| `ACCELERATION` | 固定直线（入口 0、制动/停止点按赛道配置），可选锥桶方向锚 `use_cone_direction` | 10 Hz 重发 | 10.0 m/s |
+| `TRACKDRIVE` | 全局冻结中心线的局部地平线（`horizon_distance = 120 m`，剩余不足 `reslice_remaining_distance = 15 m` 时迟滞重切，有界搜索 24 点） | `publish_period_sec = 0.10` | 探索圈 6.0 m/s、第 2 圈 7.0 m/s、第 3 圈起 9.0 m/s，`min_velocity = 3.0`，曲率限速 a=4.0 |
+| `SKIDPAD` | 固定八字几何（半径 9.125、每圈 72 点、交叉点 x=15、y=0）或 U-turn 测试替身 | 随 mission_state（10 Hz）重发 | 7.5 m/s |
+| `ACCELERATION` | 固定直线（入口 0、制动/停止点按赛道配置），可选锥桶方向锚 `use_cone_direction` | 10 Hz 重发 | 25.0 m/s（MPC 侧按 `max_speed` 截断） |
 | `EBS_TEST` | 固定直线（入口 0.3、测速点 25、停止点 35） | 10 Hz 重发 | 12.0 m/s |
 | `INSPECTION` | **不生成路径**（控制层自己走正弦转向） | — | — |
 
 <!--editor-kit-table-meta=%7B%22version%22%3A1%2C%22cells%22%3A%5B%7B%22row%22%3A3%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E5%9B%BA%E5%AE%9A%E7%9B%B4%E7%BA%BF%EF%BC%88%E5%85%A5%E5%8F%A3%200%E3%80%81%E5%88%B6%E5%8A%A8%2F%E5%81%9C%E6%AD%A2%E7%82%B9%E6%8C%89%E8%B5%9B%E9%81%93%E9%85%8D%E7%BD%AE%EF%BC%89%EF%BC%8C%E5%8F%AF%E9%80%89%E9%94%A5%E6%A1%B6%E6%96%B9%E5%90%91%E9%94%9A%20%22%7D%2C%7B%22insert%22%3A%22use_cone_direction%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%5D%7D-->
 
-**速度规划**（`TRACKDRIVE` 核心）：先算曲率 `κ`，按 `v = sqrt(a_lat/κ)` 限速，再与 `max_velocity` 取小、与 `min_velocity` 取大；随后叠三层帽子——起步限速（前 5 m 内 1.5 m/s）、短中心线/低置信度（`degraded_velocity = 1.0`）、置信度线性插值（`slow_threshold 0.45 ~ full_threshold 0.75`）。
+**速度规划**（`TRACKDRIVE` 核心）：重采样（0.5 m）补端点后做三遍三点平滑（端点固定，只在这一处平滑），先算有符号曲率 `κ`，按 `v = sqrt(a_lat/|κ|)` 限速，再与 `max_velocity` 取小、与 `min_velocity` 取大；随后叠三层帽子——起步限速（前 5 m 内 3.0 m/s）、短中心线/低置信度（`degraded_velocity = 3.0`）、置信度线性插值（`slow_threshold 0.45 ~ full_threshold 0.75`）。有符号 `κ` 写入每个航点的 `twist.angular.z` 供 MPC 直接使用（固定几何路径在生成后统一计算一次）；`linear.x` 是唯一目标速度来源。
 
 **固定路径关键设计**：`*_path_ready` 标志确保固定几何**只在启动时转换一次**，之后车怎么动都不重算终点——否则加速赛的终点会随定位漂移一起漂。
 
@@ -366,13 +366,17 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | 订阅 | `/system/emergency`（latched） | 急停 |
 | 发布 | `/control/command` | `Command{speed, angle, throttle_brake}` |
 | 发布 | `/system/mission_complete` | `Bool` |
-| 发布 | `/control/target_viz` | 前视点/预瞄点可视化 |
+| 发布 | `/control/target_viz` | `path` 路径箭头（按 MPC 处理后速度着色）+ `prediction` 预测 + `matched` 匹配点 |
 | 发布（台架） | `/control/brake_bench/target` | `UInt8` |
 
-**要点**
+**要点（五维 LTV-MPC）**
 
-- 横向：Pure Pursuit（前视距离随速度缩放，高速 7 m/s × 2.0 s = 14 m），输出转角再经 `TwistFilter` 限幅——`max_steering_rate_deg_s` 按控制频率折算每帧最大增量。
-- 纵向：目标速度 → 加速度 PID / 制动；
+- 三个跑动赛项与 EBS 共用同一个五维 LTV-MPC：状态 `[X, Y, yaw, vy, vx]`（map 位置/航向 + 车体横向/纵向速度），输入 `[前轮转角 δ(rad), 纵向加速度 ax(m/s²)]`；沿参考以 `dt = 0.1 s`、`horizon = 10` 线性化，构造带增量惩罚的凸 QP，用缩放 ADMM + Eigen LDLT 求解，约束覆盖转角/转角速率、加速度/加加速度与 `max_speed`。轨迹追踪与路径末端的可减速性由参考构建器的前后向速度可行性 pass 负责（`max_accel` / `min_accel`）。
+- 参考匹配：`MpcReferenceBuilder` 在 `projection_window = 8 m` 内按航向门限 `heading_gate = 1.4 rad` 投影取单调进度 `s`；曲率优先读航点 `twist.angular.z` 透传的有符号 κ，缺失（`|κ| ≤ 1e-6`）时回退 `curvature_window` 差分。
+- 参数：顶层 `mpc.*` 为四赛项共用基线，`<赛项>.mpc.*` 只写差异键；`max_steer` / `max_steer_rate` 由 `vehicle.max_steer_angle` 与 `control.max_steering_rate_deg_s` 派生。启动时扫描参数 overrides，未知 MPC 键或残留 `pure_pursuit` 键直接抛异常。
+- 纵向：MPC 输出的 `ax` 按控制周期积分成速度请求（相对实测速度受 `mpc.actuation.speed_error_limit` 与 `max_speed` 约束），再经各赛项速度 PID 转为驱动/制动开度；转角直接以度下发，`TwistFilter` 仅用于 `INSPECTION`。
+- 失败策略：匹配/QP 任一失败只打印 `MPC stopped: <reason>`，清空已施加控制与积分，直接下发全制动开度 `-brake_max_opening`，不复用上一拍正驱动；可视化只对 `prediction` 发 `DELETEALL`，保留上一帧 `path`/`matched`。
+- 可视化：控制侧按 `visualization.publish_rate_hz = 10 Hz` 节流发布 `/control/target_viz`（仅成功解时刷新 `path` 箭头与匹配点）；规划侧不再发布 `/planning/final_waypoints_viz`，最终路径统一在控制侧绘制。
 - `INSPECTION`：不读航点，按 `inspection.throttle / steer_amplitude / steer_period / duration` 自走正弦；
 - `EMERGENCY`：输出零指令（`speed = 0, angle = 0`，`computeThrottleBrake` 在 `emergency_` 置位时直接返回 `0`）。注意 `throttle_brake = 0` 对应 `S1 = 32767`，是**中位**——既不驱动也不制动，软件只是"松手"，真正的制动由 RES 硬件急停链路完成；
 - `mission_complete`：非循迹赛项到达终点/完成刹停后置真，由 `mission_manager` 消费（**`TRACKDRIVE` 下被忽略**，以 `lap_count` 为准）。
@@ -620,7 +624,7 @@ can_interface ──/system/start_command──► mission_manager
 | 地图一直是空的 | `/perception/fused/cones`、TF `map←odom` | 融合是否有输出、TF 是否通 |
 | 地图有锥桶但颜色乱 | `/perception/camera/cones`、`min_color_probability` | 相机是否在出框、概率是否过低 |
 | 进不了 RACE | `/planning/global_centerline_ready`、`/mapping/cone_map.is_closed`、`lap_count` | 四个条件缺哪个 |
-| 车在赛道中间"抄近路" | `/planning/centerline` 配对宽度、`lookahead_distance` | 局部配对是否跨到了另一侧锥桶 |
+| 车在赛道中间"抄近路" | `/planning/centerline` 配对宽度、`pairing_distance` | 局部配对是否跨到了另一侧锥桶 |
 | 车画龙 | `/control/command.angle`、`max_steering_rate_deg_s` | 限幅是否过小/过大 |
 | 发车瞬间冲出去 | `/planning/final_waypoints` 首点、`launch.distance` | 起步限速是否生效 |
 | 停车点漂了 | 固定路径 `*_path_ready` 标志 | 是否被重复重算 |

@@ -73,8 +73,7 @@ double planeDistance(double ax, double ay, double bx, double by)
 BoundaryDetectorNode::BoundaryDetectorNode(const rclcpp::NodeOptions & options)
 : Node("boundary_detector_node", options)
 {
-  lookahead_distance_ = declare_parameter("lookahead_distance", lookahead_distance_);
-  desired_velocity_   = declare_parameter("desired_velocity",   desired_velocity_);
+  pairing_distance_ = declare_parameter("pairing_distance", pairing_distance_);
   local_pairing_min_streak_ = declare_parameter(
     "local_pairing_min_streak", local_pairing_min_streak_);
   local_pairing_color_imbalance_ratio_ = declare_parameter(
@@ -123,7 +122,7 @@ BoundaryDetectorNode::BoundaryDetectorNode(const rclcpp::NodeOptions & options)
   if (a.min_cones < 3 || a.min_cones > 64 || acceleration_stable_frames_ < 1 ||
     a.min_width >= a.max_width || a.min_inlier_ratio > 1.0 ||
     a.max_heading_angle >= 1.57 || a.max_parallel_angle >= 1.57 ||
-    !std::isfinite(lookahead_distance_) || lookahead_distance_ <= 0.0) {
+    !std::isfinite(pairing_distance_) || pairing_distance_ <= 0.0) {
     throw std::invalid_argument("invalid acceleration fit limits");
   }
 
@@ -277,7 +276,7 @@ void BoundaryDetectorNode::processAccelerationMap(const wuta_msgs::msg::ConeMap 
   const auto & f = acceleration_fit_;
   if (!f.valid) return;
   const double center = (f.left+f.right)*0.5;
-  for (double s : {0.0, lookahead_distance_}) {
+  for (double s : {0.0, pairing_distance_}) {
     autoware_msgs::msg::Waypoint wp;
     wp.pose.header = lane.header;
     wp.pose.pose.position.x = origin.x-std::sin(f.yaw)*center+std::cos(f.yaw)*s;
@@ -413,7 +412,7 @@ std::vector<Point2d> BoundaryDetectorNode::coneMapToPoints(
     for (const auto & cone : cones) {
       const double dx = cone.position.x - vx;
       const double dy = cone.position.y - vy;
-      if (std::sqrt(dx * dx + dy * dy) < lookahead_distance_) {
+      if (std::sqrt(dx * dx + dy * dy) < pairing_distance_) {
         points.emplace_back(cone.position.x, cone.position.y, color);
       }
     }
@@ -471,7 +470,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeCenterline(
     wp.pose.pose.position.y = mp->mid.y;
     wp.pose.pose.position.z = current_pose_.pose.position.z;
     wp.pose.pose.orientation.w = 1.0;
-    wp.twist.twist.linear.x = desired_velocity_;
     lane.waypoints.push_back(wp);
   }
 
@@ -520,7 +518,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeLocalFrameCenterline(
         cone.position.x, cone.position.y,
         current_pose_.pose.position.x, current_pose_.pose.position.y);
 
-      if (distance > lookahead_distance_ || forward < -2.0) continue;
+      if (distance > pairing_distance_ || forward < -2.0) continue;
       if (std::abs(lateral) < 0.7 || std::abs(lateral) > 8.0) continue;
 
       SideCone side_cone{cone.position.x, cone.position.y, forward, lateral};
@@ -638,7 +636,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeLocalFrameCenterline(
       const double distance = std::sqrt(dx * dx + dy * dy);
       if (distance < 0.35) continue;
       if (ordered_candidates.empty()) {
-        if (candidate.forward < -1.0 || distance > lookahead_distance_) continue;
+        if (candidate.forward < -1.0 || distance > pairing_distance_) continue;
       } else if (distance > 8.0) {
         continue;
       }
@@ -699,7 +697,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeLocalFrameCenterline(
     wp.pose.pose.position.y = candidate.y;
     wp.pose.pose.position.z = current_pose_.pose.position.z;
     wp.pose.pose.orientation.w = 1.0;
-    wp.twist.twist.linear.x = desired_velocity_;
     lane.waypoints.push_back(wp);
   }
 
@@ -1093,27 +1090,16 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeGlobalCenterline(
     ordered_points.push_back(point);
   }
 
-  std::vector<geometry_msgs::msg::Point> smoothed_points = ordered_points;
-  for (std::size_t i = 0; i < ordered_points.size(); ++i) {
-    const auto & previous = ordered_points[
-      (i + ordered_points.size() - 1) % ordered_points.size()];
-    const auto & current = ordered_points[i];
-    const auto & next = ordered_points[(i + 1) % ordered_points.size()];
-    smoothed_points[i].x = 0.25 * previous.x + 0.50 * current.x + 0.25 * next.x;
-    smoothed_points[i].y = 0.25 * previous.y + 0.50 * current.y + 0.25 * next.y;
-  }
-
   lane.header.stamp = now();
   lane.header.frame_id = "map";
-  for (std::size_t i = 0; i < smoothed_points.size(); ++i) {
-    const auto & point = smoothed_points[i];
-    const auto & next = smoothed_points[(i + 1) % smoothed_points.size()];
+  for (std::size_t i = 0; i < ordered_points.size(); ++i) {
+    const auto & point = ordered_points[i];
+    const auto & next = ordered_points[(i + 1) % ordered_points.size()];
     const double yaw = std::atan2(next.y - point.y, next.x - point.x);
     autoware_msgs::msg::Waypoint waypoint;
     waypoint.pose.pose.position = point;
     waypoint.pose.pose.orientation.z = std::sin(0.5 * yaw);
     waypoint.pose.pose.orientation.w = std::cos(0.5 * yaw);
-    waypoint.twist.twist.linear.x = desired_velocity_;
     lane.waypoints.push_back(waypoint);
   }
 
@@ -1181,7 +1167,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
     const double distance = planeDistance(
       cone.position.x, cone.position.y,
       current_pose_.pose.position.x, current_pose_.pose.position.y);
-    return distance <= lookahead_distance_ && forward >= -2.0;
+    return distance <= pairing_distance_ && forward >= -2.0;
   };
 
   std::vector<Candidate> pair_candidates;
@@ -1297,7 +1283,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
       const double distance = std::sqrt(dx * dx + dy * dy);
       if (distance < 0.35) continue;
       if (ordered_candidates.empty()) {
-        if (candidate.forward < -1.0 || distance > lookahead_distance_) continue;
+        if (candidate.forward < -1.0 || distance > pairing_distance_) continue;
       } else if (distance > 8.0) {
         continue;
       }
@@ -1352,7 +1338,6 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
     wp.pose.pose.position.y = candidate.y;
     wp.pose.pose.position.z = current_pose_.pose.position.z;
     wp.pose.pose.orientation.w = 1.0;
-    wp.twist.twist.linear.x = desired_velocity_;
     lane.waypoints.push_back(wp);
   }
 
@@ -1387,8 +1372,8 @@ void BoundaryDetectorNode::publishVisualization(const autoware_msgs::msg::Lane &
   line.id     = 0;
   line.type   = visualization_msgs::msg::Marker::LINE_STRIP;
   line.action = visualization_msgs::msg::Marker::ADD;
-  line.scale.x = 0.1;
-  line.color.r = 0.0f; line.color.g = 1.0f; line.color.b = 0.0f; line.color.a = 1.0f;
+  line.scale.x = 0.12;
+  line.color.r = 1.0f; line.color.g = 0.0f; line.color.b = 1.0f; line.color.a = 1.0f;
 
   for (const auto & wp : lane.waypoints) {
     geometry_msgs::msg::Point p;

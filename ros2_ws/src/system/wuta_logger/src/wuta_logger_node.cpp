@@ -68,6 +68,8 @@ WutaLoggerNode::WutaLoggerNode(const rclcpp::NodeOptions & options)
     "record.planned_file", record_planned_file_);
   record_driven_file_ = declare_parameter(
     "record.driven_file", record_driven_file_);
+  record_centerline_file_ = declare_parameter(
+    "record.centerline_file", record_centerline_file_);
   record_flush_interval_sec_ = declare_parameter(
     "record.flush_interval_sec", record_flush_interval_sec_);
   record_max_mb_ = declare_parameter("record.max_mb", record_max_mb_);
@@ -76,11 +78,6 @@ WutaLoggerNode::WutaLoggerNode(const rclcpp::NodeOptions & options)
 
   const std::string waypoints_topic = declare_parameter(
     "topics.waypoints", std::string("/planning/final_waypoints"));
-  const std::string centerline_topic = declare_parameter(
-    "topics.centerline", std::string("/planning/centerline"));
-  const std::string global_ready_topic = declare_parameter(
-    "topics.global_centerline_ready",
-    std::string("/planning/global_centerline_ready"));
   const std::string pose_topic = declare_parameter(
     "topics.pose", std::string("/localization/pose"));
   const std::string velocity_topic = declare_parameter(
@@ -91,6 +88,10 @@ WutaLoggerNode::WutaLoggerNode(const rclcpp::NodeOptions & options)
     "topics.mission_state", std::string("/system/mission_state"));
   const std::string lap_topic = declare_parameter(
     "topics.lap_count", std::string("/system/lap_count"));
+  const std::string centerline_topic = declare_parameter(
+    "topics.centerline", std::string("/planning/centerline"));
+  const std::string centerline_ready_topic = declare_parameter(
+    "topics.centerline_ready", std::string("/planning/global_centerline_ready"));
 
   const auto data_qos = rclcpp::QoS(rclcpp::KeepLast(200)).reliable();
   const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
@@ -98,14 +99,6 @@ WutaLoggerNode::WutaLoggerNode(const rclcpp::NodeOptions & options)
   waypoints_sub_ = create_subscription<autoware_msgs::msg::Lane>(
     waypoints_topic, data_qos,
     std::bind(&WutaLoggerNode::onWaypoints, this, std::placeholders::_1));
-  centerline_sub_ = create_subscription<autoware_msgs::msg::Lane>(
-    centerline_topic, data_qos,
-    std::bind(&WutaLoggerNode::onCenterline, this, std::placeholders::_1));
-  global_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
-    global_ready_topic, latched_qos,
-    std::bind(
-      &WutaLoggerNode::onGlobalCenterlineReady, this,
-      std::placeholders::_1));
   pose_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     pose_topic, data_qos,
     std::bind(&WutaLoggerNode::onPose, this, std::placeholders::_1));
@@ -121,6 +114,13 @@ WutaLoggerNode::WutaLoggerNode(const rclcpp::NodeOptions & options)
   lap_sub_ = create_subscription<std_msgs::msg::UInt32>(
     lap_topic, latched_qos,
     std::bind(&WutaLoggerNode::onLapCount, this, std::placeholders::_1));
+  centerline_sub_ = create_subscription<autoware_msgs::msg::Lane>(
+    centerline_topic, data_qos,
+    std::bind(&WutaLoggerNode::onCenterline, this, std::placeholders::_1));
+  centerline_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
+    centerline_ready_topic, latched_qos,
+    std::bind(
+      &WutaLoggerNode::onGlobalCenterlineReady, this, std::placeholders::_1));
 
   if (!record_enabled_) {
     RCLCPP_WARN(
@@ -128,8 +128,8 @@ WutaLoggerNode::WutaLoggerNode(const rclcpp::NodeOptions & options)
   }
   RCLCPP_INFO(
     get_logger(), "wuta_logger ready: waypoints=%s, pose=%s, velocity=%s, "
-    "command=%s", waypoints_topic.c_str(), pose_topic.c_str(),
-    velocity_topic.c_str(), command_topic.c_str());
+    "command=%s, centerline=%s", waypoints_topic.c_str(), pose_topic.c_str(),
+    velocity_topic.c_str(), command_topic.c_str(), centerline_topic.c_str());
 }
 
 void WutaLoggerNode::onWaypoints(
@@ -140,25 +140,7 @@ void WutaLoggerNode::onWaypoints(
   {
     return;
   }
-  writePlannedFrame(*msg, "run");
-}
-
-void WutaLoggerNode::onCenterline(
-  const autoware_msgs::msg::Lane::SharedPtr msg)
-{
-  if (!record_enabled_ || system_state_ == State::FINISH ||
-    !global_centerline_ready_ || msg->waypoints.empty() ||
-    mission_mode_ != State::MISSION_TRACKDRIVE)
-  {
-    return;
-  }
-  writePlannedFrame(*msg, "reference");
-}
-
-void WutaLoggerNode::onGlobalCenterlineReady(
-  const std_msgs::msg::Bool::SharedPtr msg)
-{
-  global_centerline_ready_ = msg->data;
+  writePlannedFrame(*msg);
 }
 
 void WutaLoggerNode::onPose(
@@ -216,17 +198,30 @@ void WutaLoggerNode::onLapCount(const std_msgs::msg::UInt32::SharedPtr msg)
   lap_count_ = msg->data;
 }
 
+void WutaLoggerNode::onCenterline(
+  const autoware_msgs::msg::Lane::SharedPtr msg)
+{
+  if (!record_enabled_ || system_state_ == State::FINISH ||
+    msg->waypoints.empty())
+  {
+    return;
+  }
+  writeCenterlineFrame(*msg);
+}
+
+void WutaLoggerNode::onGlobalCenterlineReady(
+  const std_msgs::msg::Bool::SharedPtr msg)
+{
+  global_centerline_ready_ = msg->data;
+}
+
 void WutaLoggerNode::writePlannedFrame(
-  const autoware_msgs::msg::Lane & lane, const std::string & phase)
+  const autoware_msgs::msg::Lane & lane)
 {
   if (!record_enabled_ || lane.waypoints.empty()) {
     return;
   }
-  const bool is_reference = phase == "reference";
-  const bool has_last = is_reference ? has_last_reference_ : has_last_run_;
-  const auto & last_lane =
-    is_reference ? last_reference_lane_ : last_run_lane_;
-  if (has_last && sameLane(last_lane, lane)) {
+  if (has_last_run_ && sameLane(last_run_lane_, lane)) {
     return;
   }
 
@@ -241,7 +236,7 @@ void WutaLoggerNode::writePlannedFrame(
   for (std::size_t index = 0; index < lane.waypoints.size(); ++index) {
     const auto & waypoint = lane.waypoints[index];
     const auto & position = waypoint.pose.pose.position;
-    planned_stream_ << index << ',' << phase << ',' << lap_count_ << ','
+    planned_stream_ << index << ',' << lap_count_ << ','
                     << position.x << ',' << position.y << ','
                     << yawFromQuaternion(waypoint.pose.pose.orientation) << ','
                     << waypoint.twist.twist.linear.x << ','
@@ -252,13 +247,8 @@ void WutaLoggerNode::writePlannedFrame(
   planned_bytes_ = position > 0 ?
     static_cast<std::size_t>(position) : 0;
 
-  if (is_reference) {
-    has_last_reference_ = true;
-    last_reference_lane_ = lane;
-  } else {
-    has_last_run_ = true;
-    last_run_lane_ = lane;
-  }
+  has_last_run_ = true;
+  last_run_lane_ = lane;
 }
 
 void WutaLoggerNode::appendDrivenRecord(
@@ -305,6 +295,74 @@ void WutaLoggerNode::appendDrivenRecord(
   flushRecords();
 }
 
+void WutaLoggerNode::writeCenterlineFrame(
+  const autoware_msgs::msg::Lane & lane)
+{
+  if (!record_enabled_ || lane.waypoints.empty()) {
+    return;
+  }
+  if (has_last_centerline_ && sameLane(last_centerline_lane_, lane)) {
+    return;
+  }
+
+  ensureRecordFiles();
+  if (!centerline_stream_.is_open()) {
+    return;
+  }
+
+  const double t_sec = now().seconds();
+  const double msg_stamp_sec = stampValid(lane.header.stamp)
+    ? stampToSeconds(lane.header.stamp)
+    : std::numeric_limits<double>::quiet_NaN();
+  const std::uint64_t frame_id = centerline_frame_id_++;
+  const int closed = global_centerline_ready_ ? 1 : 0;
+  const auto & waypoints = lane.waypoints;
+  double s_m = 0.0;
+
+  centerline_stream_ << std::fixed << std::setprecision(6);
+  for (std::size_t index = 0; index < waypoints.size(); ++index) {
+    const auto & waypoint = waypoints[index];
+    const auto & position = waypoint.pose.pose.position;
+    double ds_m = 0.0;
+    if (index > 0) {
+      const auto & previous = waypoints[index - 1].pose.pose.position;
+      ds_m = std::hypot(position.x - previous.x, position.y - previous.y);
+    }
+    s_m += ds_m;
+
+    const std::size_t prev_index = index == 0 ? 0 : index - 1;
+    const std::size_t next_index =
+      index + 1 >= waypoints.size() ? index : index + 1;
+    const auto & prev = waypoints[prev_index].pose.pose.position;
+    const auto & next = waypoints[next_index].pose.pose.position;
+    const double ax = position.x - prev.x;
+    const double ay = position.y - prev.y;
+    const double bx = next.x - position.x;
+    const double by = next.y - position.y;
+    const double cx = next.x - prev.x;
+    const double cy = next.y - prev.y;
+    const double a = std::hypot(ax, ay);
+    const double b = std::hypot(bx, by);
+    const double c = std::hypot(cx, cy);
+    const double kappa = (a > 1e-3 && b > 1e-3 && c > 1e-3)
+      ? 2.0 * (ax * cy - ay * cx) / (a * b * c) : 0.0;
+
+    centerline_stream_ << msg_stamp_sec << ',' << t_sec << ','
+                       << frame_id << ',' << index << ','
+                       << lap_count_ << ',' << closed << ','
+                       << position.x << ',' << position.y << ','
+                       << yawFromQuaternion(waypoint.pose.pose.orientation) << ','
+                       << ds_m << ',' << s_m << ',' << kappa << '\n';
+  }
+  centerline_stream_.flush();
+  const std::streamoff position = centerline_stream_.tellp();
+  centerline_bytes_ = position > 0 ?
+    static_cast<std::size_t>(position) : 0;
+
+  has_last_centerline_ = true;
+  last_centerline_lane_ = lane;
+}
+
 void WutaLoggerNode::ensureRecordFiles()
 {
   if (!record_enabled_ || !mission_received_) {
@@ -317,7 +375,8 @@ void WutaLoggerNode::ensureRecordFiles()
 
   const std::string mission = missionName();
   if (record_mission_ == mission &&
-    (planned_stream_.is_open() || driven_stream_.is_open()))
+    (planned_stream_.is_open() || driven_stream_.is_open() ||
+    centerline_stream_.is_open()))
   {
     return;
   }
@@ -387,7 +446,9 @@ void WutaLoggerNode::ensureRecordFiles()
   if (!error) {
     const bool driven_exists = std::filesystem::exists(
       path / record_driven_file_, error);
-    if (planned_exists || driven_exists) {
+    const bool centerline_exists = std::filesystem::exists(
+      path / record_centerline_file_, error);
+    if (planned_exists || driven_exists || centerline_exists) {
       path /= "segments";
       path /= mission;
       path /= record_stamp_ + "_" + std::to_string(record_segment_);
@@ -414,8 +475,10 @@ void WutaLoggerNode::ensureRecordFiles()
   ++record_segment_;
   planned_part_ = 0;
   driven_part_ = 0;
+  centerline_part_ = 0;
   planned_bytes_ = 0;
   driven_bytes_ = 0;
+  centerline_bytes_ = 0;
 
   if (openRecordStream(planned_stream_, record_planned_file_)) {
     writePlannedHeader();
@@ -425,6 +488,10 @@ void WutaLoggerNode::ensureRecordFiles()
     writeDrivenHeader();
     driven_stream_.flush();
   }
+  if (openRecordStream(centerline_stream_, record_centerline_file_)) {
+    writeCenterlineHeader();
+    centerline_stream_.flush();
+  }
   RCLCPP_INFO(
     get_logger(), "Recording %s to %s", mission.c_str(), record_dir_.c_str());
 }
@@ -432,7 +499,7 @@ void WutaLoggerNode::ensureRecordFiles()
 void WutaLoggerNode::writePlannedHeader()
 {
   planned_stream_
-    << "index,phase,lap,x_m,y_m,yaw_rad,target_speed_mps,t_sec,frame_id\n";
+    << "index,lap,x_m,y_m,yaw_rad,target_speed_mps,t_sec,frame_id\n";
 }
 
 void WutaLoggerNode::writeDrivenHeader()
@@ -445,6 +512,13 @@ void WutaLoggerNode::writeDrivenHeader()
     driven_stream_ << ",speed_t_sec,cmd_t_sec";
   }
   driven_stream_ << '\n';
+}
+
+void WutaLoggerNode::writeCenterlineHeader()
+{
+  centerline_stream_
+    << "msg_stamp_sec,t_sec,frame_id,index,lap,closed,x_m,y_m,"
+       "yaw_rad,ds_m,s_m,kappa_1pm\n";
 }
 
 bool WutaLoggerNode::openRecordStream(
@@ -514,6 +588,21 @@ void WutaLoggerNode::flushRecords()
       }
     }
   }
+  if (centerline_stream_.is_open()) {
+    centerline_stream_.flush();
+    if (centerline_bytes_ >= max_bytes) {
+      centerline_stream_.close();
+      ++centerline_part_;
+      if (openRecordStream(
+          centerline_stream_,
+          rotate_filename(record_centerline_file_, centerline_part_)))
+      {
+        centerline_bytes_ = 0;
+        writeCenterlineHeader();
+        centerline_stream_.flush();
+      }
+    }
+  }
 }
 
 void WutaLoggerNode::closeRecordFiles()
@@ -526,9 +615,13 @@ void WutaLoggerNode::closeRecordFiles()
     driven_stream_.flush();
     driven_stream_.close();
   }
+  if (centerline_stream_.is_open()) {
+    centerline_stream_.flush();
+    centerline_stream_.close();
+  }
   record_mission_.clear();
-  has_last_reference_ = false;
   has_last_run_ = false;
+  has_last_centerline_ = false;
 }
 
 std::string WutaLoggerNode::missionName() const

@@ -14,10 +14,6 @@ using MissionState = wuta_msgs::msg::MissionState;
 
 namespace
 {
-double normalizeAngle(double angle)
-{
-  return std::atan2(std::sin(angle), std::cos(angle));
-}
 }  // namespace
 
 ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
@@ -43,48 +39,26 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     throw std::invalid_argument("Invalid control rate, steering rate or smoothing alpha");
   }
 
-  mpc_config_.wheel_base = vp.wheel_base;
-  mpc_config_.rear_length = declare_parameter("mpc.rear_length", 0.807);
-  mpc_config_.horizon = declare_parameter("mpc.prediction.horizon", mpc_config_.horizon);
-  mpc_config_.min_horizon = declare_parameter("mpc.prediction.min_horizon", mpc_config_.min_horizon);
-  mpc_config_.dt = declare_parameter("mpc.prediction.dt", mpc_config_.dt);
-  const auto load_weights = [this](const std::string & key, auto & weights) {
-    std::vector<double> defaults(weights.data(), weights.data()+weights.size());
-    auto values = declare_parameter<std::vector<double>>(key, defaults);
-    if (values.size()!=static_cast<size_t>(weights.size()))
-      throw std::invalid_argument(key + ": wrong number of weights");
-    for(size_t i=0;i<values.size();++i) weights[i]=values[i];
-  };
-  load_weights("mpc.weights.state", mpc_config_.q);
-  load_weights("mpc.weights.input", mpc_config_.r);
-  load_weights("mpc.weights.increment", mpc_config_.s);
-  mpc_config_.max_steer = vp.max_steer_angle * M_PI / 180.0;
-  mpc_config_.max_steer_rate = max_steering_rate_deg_s * M_PI / 180.0;
-  mpc_config_.min_accel = declare_parameter("mpc.limits.min_accel", mpc_config_.min_accel);
-  mpc_config_.max_accel = declare_parameter("mpc.limits.max_accel", mpc_config_.max_accel);
-  mpc_config_.max_jerk = declare_parameter("mpc.limits.max_jerk", mpc_config_.max_jerk);
-  mpc_config_.max_speed = declare_parameter("mpc.limits.max_speed", mpc_config_.max_speed);
-  mpc_config_.projection_window = declare_parameter("mpc.reference.projection_window", mpc_config_.projection_window);
-  mpc_config_.heading_gate = declare_parameter("mpc.reference.heading_gate", mpc_config_.heading_gate);
-  mpc_config_.curvature_window = declare_parameter("mpc.reference.curvature_window", mpc_config_.curvature_window);
-  mpc_config_.max_lateral_correction = declare_parameter("mpc.max_lateral_correction", mpc_config_.max_lateral_correction);
-  mpc_config_.max_iterations = declare_parameter("mpc.solver.max_iterations", mpc_config_.max_iterations);
-  mpc_config_.tolerance = declare_parameter("mpc.solver.tolerance", mpc_config_.tolerance);
-  mpc_config_.rho = declare_parameter("mpc.solver.rho", mpc_config_.rho);
-  mpc_config_.max_solve_time = declare_parameter("mpc.solver.max_solve_time", mpc_config_.max_solve_time);
+  const double max_steer_angle_rad = vp.max_steer_angle * M_PI / 180.0;
+  const double max_steer_rate_rad_s = max_steering_rate_deg_s * M_PI / 180.0;
+  std::set<std::string> mpc_keys;
+  const MpcConfig base_mpc = loadMpcConfig(
+    "mpc", MpcConfig{}, vp.wheel_base, max_steer_angle_rad, max_steer_rate_rad_s, mpc_keys);
   mpc_speed_error_limit_ = declare_parameter("mpc.actuation.speed_error_limit", 1.0);
   mpc_path_timeout_ = declare_parameter("mpc.reference.path_timeout", mpc_path_timeout_);
   mpc_velocity_in_map_ = declare_parameter("mpc.velocity_in_map_frame", false);
+  mpc_keys.insert("mpc.actuation.speed_error_limit");
+  mpc_keys.insert("mpc.reference.path_timeout");
+  mpc_keys.insert("mpc.velocity_in_map_frame");
   mpc_control_dt_ = 1.0 / rate_hz;
   if (!std::isfinite(mpc_speed_error_limit_) || mpc_speed_error_limit_<=0 ||
       !std::isfinite(mpc_path_timeout_) || mpc_path_timeout_<=0 ||
-      mpc_config_.max_solve_time>=mpc_control_dt_)
+      base_mpc.max_solve_time>=mpc_control_dt_)
     throw std::invalid_argument("MPC path timeout must be positive; solver budget must be below control period");
-  mpc_ = std::make_unique<MPC>(mpc_config_);
-  mpc_reference_ = std::make_unique<MpcReferenceBuilder>(mpc_config_);
 
   // 各赛项独立调参
-  loadMissionConfig();
+  loadMissionConfig(base_mpc, vp.wheel_base, max_steer_angle_rad, max_steer_rate_rad_s, mpc_keys);
+  loadVisualizationConfig();
   brake_bench_mode_ = declare_parameter("brake_bench_mode", false);
   bench_delay_sec_ = declare_parameter("acceleration.bench_brake.delay_sec", 5.0);
   bench_pre_drive_opening_ = declare_parameter("acceleration.bench_brake.pre_drive_opening", 0.05);
@@ -112,7 +86,6 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
     inspection_steer_freq_ = half_cycles / (2.0 * inspection_duration_);
   }
 
-  pure_pursuit_ = std::make_unique<PurePursuit>(vp, accel_cfg_.pp);
   twist_filter_ = std::make_unique<TwistFilter>(
     vp, rate_hz, max_steering_rate_deg_s, filter_cfg);
   applyMissionConfig(mission_mode_);
@@ -169,18 +142,97 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
 
 }
 
-void ControllerNode::loadMissionConfig()
+MpcConfig ControllerNode::loadMpcConfig(
+  const std::string & prefix, const MpcConfig & base,
+  double wheel_base, double max_steer_angle_rad, double max_steer_rate_rad_s,
+  std::set<std::string> & declared_keys)
 {
-  auto load_pp_common = [this](const std::string & ns, PurePursuit::Config & c) {
-    c.max_progress_advance = declare_parameter(
-      ns + ".max_progress_advance", c.max_progress_advance);
-    c.terminal_progress_distance = declare_parameter(
-      ns + ".terminal_progress_distance", c.terminal_progress_distance);
-    c.course_speed_threshold = declare_parameter(
-      ns + ".course_speed_threshold", c.course_speed_threshold);
-    c.forward_margin = declare_parameter(
-      ns + ".forward_margin", c.forward_margin);
+  MpcConfig cfg = base;
+  auto declare_value = [this, &prefix, &declared_keys](
+      const std::string & suffix, auto & field) {
+      const std::string key = prefix + "." + suffix;
+      field = declare_parameter(key, field);
+      declared_keys.insert(key);
+    };
+  declare_value("rear_length", cfg.rear_length);
+  declare_value("prediction.horizon", cfg.horizon);
+  declare_value("prediction.min_horizon", cfg.min_horizon);
+  declare_value("prediction.dt", cfg.dt);
+  auto load_weights = [&](const std::string & suffix, auto & weights) {
+    const std::string key = prefix + "." + suffix;
+    std::vector<double> defaults(weights.data(), weights.data() + weights.size());
+    auto values = declare_parameter<std::vector<double>>(key, defaults);
+    declared_keys.insert(key);
+    if (values.size() != static_cast<size_t>(weights.size()))
+      throw std::invalid_argument(key + ": wrong number of weights");
+    for (size_t i = 0; i < values.size(); ++i) weights[i] = values[i];
   };
+  load_weights("weights.state", cfg.q);
+  load_weights("weights.input", cfg.r);
+  load_weights("weights.increment", cfg.s);
+  declare_value("limits.min_accel", cfg.min_accel);
+  declare_value("limits.max_accel", cfg.max_accel);
+  declare_value("limits.max_jerk", cfg.max_jerk);
+  declare_value("limits.max_speed", cfg.max_speed);
+  declare_value("max_lateral_correction", cfg.max_lateral_correction);
+  declare_value("reference.projection_window", cfg.projection_window);
+  declare_value("reference.heading_gate", cfg.heading_gate);
+  declare_value("reference.curvature_window", cfg.curvature_window);
+  declare_value("solver.max_iterations", cfg.max_iterations);
+  declare_value("solver.tolerance", cfg.tolerance);
+  declare_value("solver.rho", cfg.rho);
+  declare_value("solver.max_solve_time", cfg.max_solve_time);
+  cfg.wheel_base = wheel_base;
+  cfg.max_steer = max_steer_angle_rad;
+  cfg.max_steer_rate = max_steer_rate_rad_s;
+  cfg.validate();
+  return cfg;
+}
+
+void ControllerNode::loadVisualizationConfig()
+{
+  auto & v = visualization_cfg_;
+  v.enabled = declare_parameter("visualization.enabled", v.enabled);
+  v.publish_rate_hz = declare_parameter("visualization.publish_rate_hz", v.publish_rate_hz);
+  v.arrow_enabled = declare_parameter("visualization.arrow.enabled", v.arrow_enabled);
+  v.prediction_enabled = declare_parameter(
+    "visualization.prediction.enabled", v.prediction_enabled);
+  v.arrow_spacing = declare_parameter("visualization.arrow.spacing", v.arrow_spacing);
+  v.arrow_max_distance = declare_parameter(
+    "visualization.arrow.max_distance", v.arrow_max_distance);
+  v.arrow_length = declare_parameter("visualization.arrow.length", v.arrow_length);
+  v.arrow_width = declare_parameter("visualization.arrow.width", v.arrow_width);
+  v.arrow_z = declare_parameter("visualization.arrow.z", v.arrow_z);
+  v.speed_color_min = declare_parameter(
+    "visualization.speed_color.min", v.speed_color_min);
+  v.speed_color_max = declare_parameter(
+    "visualization.speed_color.max", v.speed_color_max);
+  std::vector<double> prediction_color{
+    v.prediction_color[0], v.prediction_color[1], v.prediction_color[2]};
+  prediction_color = declare_parameter<std::vector<double>>(
+    "visualization.prediction.color", prediction_color);
+  if (prediction_color.size() != 3) {
+    throw std::invalid_argument("visualization.prediction.color must have 3 elements");
+  }
+  for (int i = 0; i < 3; ++i) v.prediction_color[i] = prediction_color[i];
+  v.matched_radius = declare_parameter("visualization.matched.radius", v.matched_radius);
+  if (!std::isfinite(v.publish_rate_hz) || v.publish_rate_hz <= 0 ||
+      !std::isfinite(v.arrow_spacing) || v.arrow_spacing <= 0 ||
+      !std::isfinite(v.arrow_max_distance) || v.arrow_max_distance <= 0 ||
+      !std::isfinite(v.arrow_length) || v.arrow_length <= 0 ||
+      !std::isfinite(v.arrow_width) || v.arrow_width <= 0 ||
+      !std::isfinite(v.arrow_z) ||
+      !std::isfinite(v.speed_color_min) || !std::isfinite(v.speed_color_max) ||
+      v.speed_color_max <= v.speed_color_min ||
+      !std::isfinite(v.matched_radius) || v.matched_radius <= 0) {
+    throw std::invalid_argument("Invalid visualization parameters");
+  }
+}
+
+void ControllerNode::loadMissionConfig(
+  MpcConfig base, double wheel_base, double max_steer_angle_rad,
+  double max_steer_rate_rad_s, std::set<std::string> & mpc_keys)
+{
   auto load_pid = [this](const std::string & ns, MissionConfig & m) {
     m.pid_kp = declare_parameter(ns + ".pid.kp", m.pid_kp);
     m.pid_ki = declare_parameter(ns + ".pid.ki", m.pid_ki);
@@ -218,74 +270,42 @@ void ControllerNode::loadMissionConfig()
       ns + ".finish.speed_threshold", m.finish_speed_threshold);
   };
 
-  accel_cfg_.pp.ld_ratio = declare_parameter(
-    "acceleration.pure_pursuit.lookahead_ratio", accel_cfg_.pp.ld_ratio);
-  accel_cfg_.pp.min_lookahead = declare_parameter(
-    "acceleration.pure_pursuit.min_lookahead", accel_cfg_.pp.min_lookahead);
-  accel_cfg_.pp.max_lookahead = declare_parameter(
-    "acceleration.pure_pursuit.max_lookahead", accel_cfg_.pp.max_lookahead);
-  load_pp_common("acceleration.pure_pursuit", accel_cfg_.pp);
+  accel_cfg_.mpc = loadMpcConfig(
+    "acceleration.mpc", base, wheel_base, max_steer_angle_rad, max_steer_rate_rad_s, mpc_keys);
   load_pid("acceleration", accel_cfg_);
   load_finish("acceleration", accel_cfg_);
 
-  ebs_cfg_.pp.ld_ratio = declare_parameter(
-    "ebs.pure_pursuit.lookahead_ratio", ebs_cfg_.pp.ld_ratio);
-  ebs_cfg_.pp.min_lookahead = declare_parameter(
-    "ebs.pure_pursuit.min_lookahead", ebs_cfg_.pp.min_lookahead);
-  ebs_cfg_.pp.max_lookahead = declare_parameter(
-    "ebs.pure_pursuit.max_lookahead", ebs_cfg_.pp.max_lookahead);
-  load_pp_common("ebs.pure_pursuit", ebs_cfg_.pp);
+  ebs_cfg_.mpc = loadMpcConfig(
+    "ebs.mpc", base, wheel_base, max_steer_angle_rad, max_steer_rate_rad_s, mpc_keys);
   load_pid("ebs", ebs_cfg_);
   load_finish("ebs", ebs_cfg_);
 
-  skidpad_lookahead_ = declare_parameter(
-    "skidpad.pure_pursuit.lookahead", skidpad_lookahead_);
-  load_pp_common("skidpad.pure_pursuit", skidpad_cfg_.pp);
+  skidpad_cfg_.mpc = loadMpcConfig(
+    "skidpad.mpc", base, wheel_base, max_steer_angle_rad, max_steer_rate_rad_s, mpc_keys);
   load_pid("skidpad", skidpad_cfg_);
   load_finish("skidpad", skidpad_cfg_);
 
-  trackdrive_lookahead_ = declare_parameter(
-    "trackdrive.pure_pursuit.max_lookahead", trackdrive_lookahead_);
-  trackdrive_min_lookahead_ = declare_parameter(
-    "trackdrive.pure_pursuit.min_lookahead", trackdrive_min_lookahead_);
-  trackdrive_min_lookahead_ = std::min(trackdrive_min_lookahead_, trackdrive_lookahead_);
-  trackdrive_dynamic_lookahead_ = declare_parameter(
-    "trackdrive.pure_pursuit.dynamic_lookahead", trackdrive_dynamic_lookahead_);
-  trackdrive_curvature_preview_distance_ = declare_parameter(
-    "trackdrive.pure_pursuit.curvature_preview_distance",
-    trackdrive_curvature_preview_distance_);
-  trackdrive_straight_curvature_ = declare_parameter(
-    "trackdrive.pure_pursuit.straight_curvature", trackdrive_straight_curvature_);
-  trackdrive_corner_curvature_ = declare_parameter(
-    "trackdrive.pure_pursuit.corner_curvature", trackdrive_corner_curvature_);
-  trackdrive_corner_curvature_ = std::max(
-    trackdrive_corner_curvature_, trackdrive_straight_curvature_ + 1e-6);
-  trackdrive_lookahead_rate_limit_ = declare_parameter(
-    "trackdrive.pure_pursuit.lookahead_rate_limit", trackdrive_lookahead_rate_limit_);
-  curvature_percentile_ = declare_parameter(
-    "trackdrive.pure_pursuit.curvature_percentile", curvature_percentile_);
-  curvature_peak_factor_ = declare_parameter(
-    "trackdrive.pure_pursuit.curvature_peak_factor", curvature_peak_factor_);
-  trackdrive_cfg_.pp.min_lookahead = trackdrive_min_lookahead_;
-  trackdrive_cfg_.pp.max_lookahead = trackdrive_lookahead_;
-  load_pp_common("trackdrive.pure_pursuit", trackdrive_cfg_.pp);
+  trackdrive_cfg_.mpc = loadMpcConfig(
+    "trackdrive.mpc", base, wheel_base, max_steer_angle_rad, max_steer_rate_rad_s, mpc_keys);
   load_pid("trackdrive", trackdrive_cfg_);
-  trackdrive_target_loss_hold_time_ = declare_parameter(
-    "trackdrive.target_loss_hold_time", trackdrive_target_loss_hold_time_);
-  filtered_trackdrive_lookahead_ = trackdrive_lookahead_;
-  for (const auto * cfg : {&accel_cfg_, &ebs_cfg_, &skidpad_cfg_, &trackdrive_cfg_}) {
-    if (!std::isfinite(cfg->pp.ld_ratio) || cfg->pp.ld_ratio <= 0 ||
-      !std::isfinite(cfg->pp.min_lookahead) || cfg->pp.min_lookahead <= 0 ||
-      !std::isfinite(cfg->pp.max_lookahead) || cfg->pp.max_lookahead < cfg->pp.min_lookahead) {
-      throw std::invalid_argument("前视距离参数必须有限、为正且上下限有序");
+
+  const auto & overrides = get_node_parameters_interface()->get_parameter_overrides();
+  for (const auto & entry : overrides) {
+    const std::string & key = entry.first;
+    if (key.find("pure_pursuit") != std::string::npos) {
+      throw std::invalid_argument("已移除 Pure Pursuit 参数: " + key);
+    }
+    const bool mpc_scoped =
+      key.rfind("mpc.", 0) == 0 || key.find(".mpc.") != std::string::npos;
+    if (mpc_scoped && mpc_keys.find(key) == mpc_keys.end()) {
+      throw std::invalid_argument("未知 MPC 参数: " + key);
     }
   }
-  if (!std::isfinite(curvature_percentile_) || curvature_percentile_ < 0 || curvature_percentile_ > 1 ||
-    !std::isfinite(curvature_peak_factor_) || curvature_peak_factor_ < 0 ||
-    !std::isfinite(trackdrive_lookahead_rate_limit_) || trackdrive_lookahead_rate_limit_ < 0 ||
-    !std::isfinite(trackdrive_straight_curvature_) || trackdrive_straight_curvature_ < 0 ||
-    !std::isfinite(trackdrive_corner_curvature_) || trackdrive_corner_curvature_ <= trackdrive_straight_curvature_) {
-    throw std::invalid_argument("曲率前视参数无效");
+  for (const auto * cfg : {&accel_cfg_, &ebs_cfg_, &skidpad_cfg_, &trackdrive_cfg_}) {
+    RCLCPP_INFO(
+      get_logger(),
+      "MPC mission config: max_speed=%.2f min_accel=%.2f max_accel=%.2f horizon=%d",
+      cfg->mpc.max_speed, cfg->mpc.min_accel, cfg->mpc.max_accel, cfg->mpc.horizon);
   }
 }
 
@@ -303,7 +323,9 @@ const ControllerNode::MissionConfig & ControllerNode::configFor(uint8_t mission_
 void ControllerNode::applyMissionConfig(uint8_t mission_mode)
 {
   const MissionConfig & cfg = configFor(mission_mode);
-  pure_pursuit_->setConfig(cfg.pp);
+  mpc_config_ = cfg.mpc;
+  mpc_ = std::make_unique<MPC>(cfg.mpc);
+  mpc_reference_ = std::make_unique<MpcReferenceBuilder>(cfg.mpc);
   pid_speed_kp_ = cfg.pid_kp;
   pid_speed_ki_ = cfg.pid_ki;
   pid_speed_kd_ = cfg.pid_kd;
@@ -327,7 +349,6 @@ void ControllerNode::resetControlPipeline()
   mpc_applied_.setZero();
   mpc_speed_request_ready_ = false;
   if (mpc_reference_) mpc_reference_->reset();
-  last_valid_trackdrive_cmd_ready_ = false;
 }
 
 void ControllerNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
@@ -444,7 +465,6 @@ void ControllerNode::onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg)
   waypoints_ = msg->waypoints;
   waypoints_ready_ = !waypoints_.empty();
   if (changed) {
-    pure_pursuit_->reset();
     mission_complete_ = false;
   }
 }
@@ -565,14 +585,18 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
   }
   const auto &mission = configFor(mission_mode_);
   std::vector<MpcPathPoint> path;
-  for (const auto &wp : waypoints_)
-    path.push_back({wp.pose.pose.position.x, wp.pose.pose.position.y, wp.twist.twist.linear.x});
+  path.reserve(waypoints_.size());
+  for (const auto &wp : waypoints_) {
+    path.push_back({wp.pose.pose.position.x, wp.pose.pose.position.y,
+                    wp.twist.twist.linear.x, wp.twist.twist.angular.z});
+  }
   // Trackdrive endpoints are the end of local visibility, not a planned stop.
   mpc_reference_->setPath(path, mission.has_finish);
   MpcState measured;
   measured << vehicle_state_.x, vehicle_state_.y, vehicle_state_.yaw, vehicle_state_.vy,
       vehicle_state_.vx;
   auto reference = mpc_reference_->build(measured);
+  mpc_progress_ = reference.progress;
   if (mission.has_finish && reference.terminal &&
       std::hypot(path.back().x - measured[0], path.back().y - measured[1]) <=
           mission.finish_position_tolerance &&
@@ -593,6 +617,8 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
     cmd.header.frame_id = "base_link";
     cmd.throttle_brake = -brake_max_opening_;
     cmd_pub_->publish(cmd);
+    publishPredictionDeleteAll();
+    if (mpc_reference_->finalPath().empty()) publishPathDeleteAll();
     return;
   }
   // Integrate the acceleration request across control ticks. Re-anchoring it to
@@ -623,8 +649,14 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
                        "MPC s=%.2f delta=%.2f deg ax=%.3f m/s2 target=%.2f m/s opening=%.3f horizon=%zu/%d",
                        reference.progress, cmd.angle, result.input[1], cmd.speed,
                        cmd.throttle_brake, reference.inputs.size(), mpc_config_.horizon);
-  if (target_viz_pub_->get_subscription_count() > 0 && reference.states.size() > 1)
-    publishVisualization(reference.states[1][0], reference.states[1][1]);
+  if (target_viz_pub_->get_subscription_count() > 0 && reference.states.size() > 1) {
+    const double viz_period = 1.0 / visualization_cfg_.publish_rate_hz;
+    if (last_visualization_time_.nanoseconds() == 0 ||
+        (loop_time - last_visualization_time_).seconds() >= viz_period) {
+      publishVisualization(*mpc_reference_, reference, result);
+      last_visualization_time_ = loop_time;
+    }
+  }
 }
 
 void ControllerNode::publishBenchCommand(double throttle_brake, uint8_t target)
@@ -711,67 +743,6 @@ void ControllerNode::runBrakeBench()
 #endif
 }
 
-double ControllerNode::trackdriveLookahead(const rclcpp::Time & loop_time)
-{
-  if (!trackdrive_dynamic_lookahead_ || waypoints_.size() < 3) {
-    filtered_trackdrive_lookahead_ = trackdrive_lookahead_;
-    last_trackdrive_lookahead_time_ = loop_time;
-    return filtered_trackdrive_lookahead_;
-  }
-
-  std::vector<double> curvatures;
-  double inspected_distance = 0.0;
-  const double course = velocityCourse(
-    vehicle_state_, trackdrive_cfg_.pp.course_speed_threshold);
-  for (size_t i = 0; i + 2 < waypoints_.size(); ++i) {
-    const auto & p0 = waypoints_[i].pose.pose.position;
-    const auto & p1 = waypoints_[i + 1].pose.pose.position;
-    const auto & p2 = waypoints_[i + 2].pose.pose.position;
-    const double forward =
-      (p1.x - vehicle_state_.x) * std::cos(course) +
-      (p1.y - vehicle_state_.y) * std::sin(course);
-    if (forward < -trackdrive_cfg_.pp.forward_margin) continue;
-
-    const double ds0 = std::hypot(p1.x - p0.x, p1.y - p0.y);
-    const double ds1 = std::hypot(p2.x - p1.x, p2.y - p1.y);
-    if (ds0 < 1e-3 || ds1 < 1e-3) continue;
-    inspected_distance += ds0;
-    if (inspected_distance > trackdrive_curvature_preview_distance_) break;
-
-    const double heading0 = std::atan2(p1.y - p0.y, p1.x - p0.x);
-    const double heading1 = std::atan2(p2.y - p1.y, p2.x - p1.x);
-    curvatures.push_back(std::abs(normalizeAngle(heading1 - heading0)) /
-                         (0.5 * (ds0 + ds1)));
-  }
-
-  double effective_curvature = 0.0;
-  if (!curvatures.empty()) {
-    std::sort(curvatures.begin(), curvatures.end());
-    const size_t percentile_index = static_cast<size_t>(
-      curvature_percentile_ * static_cast<double>(curvatures.size() - 1));
-    effective_curvature = std::max(
-      curvatures[percentile_index], curvature_peak_factor_ * curvatures.back());
-  }
-  const double curvature_ratio = std::clamp(
-    (effective_curvature - trackdrive_straight_curvature_) /
-      (trackdrive_corner_curvature_ - trackdrive_straight_curvature_),
-    0.0, 1.0);
-  const double desired = trackdrive_lookahead_ - curvature_ratio *
-    (trackdrive_lookahead_ - trackdrive_min_lookahead_);
-
-  if (last_trackdrive_lookahead_time_.nanoseconds() != 0) {
-    const double dt = std::max(0.0, (loop_time - last_trackdrive_lookahead_time_).seconds());
-    const double max_change = trackdrive_lookahead_rate_limit_ * dt;
-    filtered_trackdrive_lookahead_ += std::clamp(
-      desired - filtered_trackdrive_lookahead_, -max_change, max_change);
-  } else {
-    filtered_trackdrive_lookahead_ = desired;
-  }
-  last_trackdrive_lookahead_time_ = loop_time;
-  return std::clamp(
-    filtered_trackdrive_lookahead_, trackdrive_min_lookahead_, trackdrive_lookahead_);
-}
-
 bool ControllerNode::isSamePath(
   const std::vector<autoware_msgs::msg::Waypoint> & candidate) const
 {
@@ -835,44 +806,210 @@ void ControllerNode::publishMissionComplete()
   mission_complete_pub_->publish(complete);
   RCLCPP_INFO(
     get_logger(),
-    "Mission complete: mode=%u progress=%d/%zu pose=(%.3f, %.3f) speed=%.3f m/s",
+    "Mission complete: mode=%u progress=%.2f/%zu pose=(%.3f, %.3f) speed=%.3f m/s",
     mission_mode_,
-    pure_pursuit_->progressIndex(), waypoints_.size() - 1,
+    mpc_progress_, waypoints_.size() - 1,
     vehicle_state_.x, vehicle_state_.y, vehicle_state_.velocity);
 }
 
-void ControllerNode::publishVisualization(double target_x, double target_y)
+void ControllerNode::publishPredictionDeleteAll()
 {
+  if (!visualization_cfg_.enabled || target_viz_pub_->get_subscription_count() == 0) return;
   visualization_msgs::msg::MarkerArray arr;
   visualization_msgs::msg::Marker m;
   m.header.frame_id = "map";
-  m.header.stamp    = now();
-  m.ns     = "pp_target";
-  m.id     = 0;
-  m.type   = visualization_msgs::msg::Marker::SPHERE;
-  m.action = visualization_msgs::msg::Marker::ADD;
-  m.pose.position.x  = target_x;
-  m.pose.position.y  = target_y;
-  m.pose.position.z  = 0.5;
-  m.pose.orientation.w = 1.0;
-  m.scale.x = 0.5; m.scale.y = 0.5; m.scale.z = 0.5;
-  m.color.r = 1.0f; m.color.g = 0.3f; m.color.b = 0.0f; m.color.a = 1.0f;
+  m.header.stamp = now();
+  m.ns = "prediction";
+  m.action = visualization_msgs::msg::Marker::DELETEALL;
   arr.markers.push_back(m);
+  target_viz_pub_->publish(arr);
+}
 
-  visualization_msgs::msg::Marker circle;
-  circle.header = m.header;
-  circle.ns   = "pp_lookahead";
-  circle.id   = 1;
-  circle.type = visualization_msgs::msg::Marker::CYLINDER;
-  circle.action = visualization_msgs::msg::Marker::ADD;
-  circle.pose.position.x = vehicle_state_.x;
-  circle.pose.position.y = vehicle_state_.y;
-  circle.pose.position.z = 0.0;
-  circle.pose.orientation.w = 1.0;
-  const double ld = pure_pursuit_->lookaheadDistance();
-  circle.scale.x = ld * 2; circle.scale.y = ld * 2; circle.scale.z = 0.05;
-  circle.color.r = 0.0f; circle.color.g = 0.6f; circle.color.b = 1.0f; circle.color.a = 0.3f;
-  arr.markers.push_back(circle);
+void ControllerNode::publishPathDeleteAll()
+{
+  if (!visualization_cfg_.enabled || target_viz_pub_->get_subscription_count() == 0) return;
+  visualization_msgs::msg::MarkerArray arr;
+  visualization_msgs::msg::Marker m;
+  m.header.frame_id = "map";
+  m.header.stamp = now();
+  m.ns = "path";
+  m.action = visualization_msgs::msg::Marker::DELETEALL;
+  arr.markers.push_back(m);
+  target_viz_pub_->publish(arr);
+}
+
+void ControllerNode::publishVisualization(
+  const MpcReferenceBuilder & builder,
+  const MpcReference & reference,
+  const MpcResult & result)
+{
+  if (!visualization_cfg_.enabled) return;
+  const auto & vcfg = visualization_cfg_;
+  const auto now_t = now();
+
+  visualization_msgs::msg::MarkerArray arr;
+  const auto make_header = [&now_t]() {
+      std_msgs::msg::Header header;
+      header.frame_id = "map";
+      header.stamp = now_t;
+      return header;
+    };
+
+  const auto & path = builder.finalPath();
+  const auto & arc = builder.arcLength();
+  const auto & headings = builder.headings();
+  const auto & speeds = builder.finalSpeed();
+  if (!vcfg.arrow_enabled || path.size() < 2 || arc.size() != path.size() ||
+      headings.size() != path.size() || speeds.size() != path.size()) {
+    visualization_msgs::msg::Marker del;
+    del.header = make_header();
+    del.ns = "path";
+    del.action = visualization_msgs::msg::Marker::DELETEALL;
+    arr.markers.push_back(del);
+  } else {
+    struct ColorStop { double t; float r, g, b; };
+    const ColorStop stops[] = {
+      {0.0, 0.0f, 0.0f, 1.0f},
+      {0.25, 0.0f, 1.0f, 1.0f},
+      {0.5, 0.0f, 1.0f, 0.0f},
+      {0.75, 1.0f, 1.0f, 0.0f},
+      {1.0, 1.0f, 0.0f, 0.0f}};
+    const auto speed_color = [&vcfg, &stops](double speed, std_msgs::msg::ColorRGBA & color) {
+        const double t = std::clamp(
+          (speed - vcfg.speed_color_min) /
+            (vcfg.speed_color_max - vcfg.speed_color_min),
+          0.0, 1.0);
+        size_t index = 0;
+        while (index + 1 < sizeof(stops) / sizeof(stops[0]) &&
+               t > stops[index + 1].t) {
+          ++index;
+        }
+        const auto & a = stops[index];
+        const auto & b = stops[std::min(index + 1, sizeof(stops) / sizeof(stops[0]) - 1)];
+        const double span = b.t - a.t;
+        const double ratio = span > 1e-9 ? (t - a.t) / span : 0.0;
+        color.r = static_cast<float>(a.r + ratio * (b.r - a.r));
+        color.g = static_cast<float>(a.g + ratio * (b.g - a.g));
+        color.b = static_cast<float>(a.b + ratio * (b.b - a.b));
+        color.a = 1.0f;
+      };
+    const auto sample_at = [&path, &arc, &headings, &speeds](
+        double s, double & x, double & y, double & yaw, double & speed) {
+        s = std::clamp(s, 0.0, arc.back());
+        const auto it = std::upper_bound(arc.begin(), arc.end(), s);
+        size_t b = std::min<size_t>(
+          static_cast<size_t>(it - arc.begin()), arc.size() - 1);
+        b = std::max<size_t>(1, b);
+        const size_t a = b - 1;
+        const double span = arc[b] - arc[a];
+        const double t = span > 1e-9 ? (s - arc[a]) / span : 0.0;
+        const auto lerp = [t](double lhs, double rhs) { return lhs + t * (rhs - lhs); };
+        x = lerp(path[a].x, path[b].x);
+        y = lerp(path[a].y, path[b].y);
+        yaw = lerp(headings[a], headings[b]);
+        speed = lerp(speeds[a], speeds[b]);
+      };
+
+    visualization_msgs::msg::Marker arrows;
+    arrows.header = make_header();
+    arrows.ns = "path";
+    arrows.id = 0;
+    arrows.type = visualization_msgs::msg::Marker::TRIANGLE_LIST;
+    arrows.action = visualization_msgs::msg::Marker::ADD;
+    arrows.pose.orientation.w = 1.0;
+    arrows.scale.x = 1.0;
+    arrows.scale.y = 1.0;
+    arrows.scale.z = 1.0;
+    const double start_s = reference.progress;
+    const double end_s = std::min(
+      arc.back(), reference.progress + vcfg.arrow_max_distance);
+    const double half_length = 0.5 * vcfg.arrow_length;
+    const double half_width = 0.5 * vcfg.arrow_width;
+    const auto append_arrow = [&](double s) {
+        double x = 0.0, y = 0.0, yaw = 0.0, speed = 0.0;
+        sample_at(s, x, y, yaw, speed);
+        const double dx = std::cos(yaw), dy = std::sin(yaw);
+        const double nx = -dy, ny = dx;
+        const double z = vcfg.arrow_z;
+        const auto point = [](double px, double py, double pz) {
+            geometry_msgs::msg::Point p;
+            p.x = px; p.y = py; p.z = pz;
+            return p;
+          };
+        const auto tip = point(x + half_length * dx, y + half_length * dy, z);
+        const auto left = point(
+          x - half_length * dx + half_width * nx,
+          y - half_length * dy + half_width * ny, z);
+        const auto right = point(
+          x - half_length * dx - half_width * nx,
+          y - half_length * dy - half_width * ny, z);
+        const auto notch = point(
+          x - 0.5 * half_length * dx, y - 0.5 * half_length * dy, z);
+        std_msgs::msg::ColorRGBA color;
+        speed_color(speed, color);
+        const geometry_msgs::msg::Point vertices[] = {
+          tip, left, notch, tip, notch, right};
+        for (const auto & vertex : vertices) {
+          arrows.points.push_back(vertex);
+          arrows.colors.push_back(color);
+        }
+      };
+    for (double s = start_s; s <= end_s + 1e-9; s += vcfg.arrow_spacing) {
+      append_arrow(s);
+    }
+    arr.markers.push_back(arrows);
+  }
+
+  if (!vcfg.prediction_enabled) {
+    visualization_msgs::msg::Marker del;
+    del.header = make_header();
+    del.ns = "prediction";
+    del.action = visualization_msgs::msg::Marker::DELETEALL;
+    arr.markers.push_back(del);
+  } else {
+    visualization_msgs::msg::Marker prediction;
+    prediction.header = make_header();
+    prediction.ns = "prediction";
+    prediction.id = 0;
+    prediction.type = visualization_msgs::msg::Marker::LINE_STRIP;
+    prediction.action = visualization_msgs::msg::Marker::ADD;
+    prediction.pose.orientation.w = 1.0;
+    prediction.scale.x = 0.08;
+    prediction.color.r = static_cast<float>(vcfg.prediction_color[0]);
+    prediction.color.g = static_cast<float>(vcfg.prediction_color[1]);
+    prediction.color.b = static_cast<float>(vcfg.prediction_color[2]);
+    prediction.color.a = 1.0f;
+    for (const auto & state : result.prediction) {
+      geometry_msgs::msg::Point p;
+      p.x = state[0];
+      p.y = state[1];
+      p.z = 0.10;
+      prediction.points.push_back(p);
+    }
+    arr.markers.push_back(prediction);
+  }
+
+  if (!reference.states.empty()) {
+    const auto & matched_state = reference.states.front();
+    visualization_msgs::msg::Marker matched;
+    matched.header = make_header();
+    matched.ns = "matched";
+    matched.id = 0;
+    matched.type = visualization_msgs::msg::Marker::SPHERE;
+    matched.action = visualization_msgs::msg::Marker::ADD;
+    matched.pose.position.x = matched_state[0];
+    matched.pose.position.y = matched_state[1];
+    matched.pose.position.z = vcfg.arrow_z;
+    matched.pose.orientation.w = 1.0;
+    matched.scale.x = 2.0 * vcfg.matched_radius;
+    matched.scale.y = 2.0 * vcfg.matched_radius;
+    matched.scale.z = 2.0 * vcfg.matched_radius;
+    matched.color.r = 1.0f;
+    matched.color.g = 1.0f;
+    matched.color.b = 1.0f;
+    matched.color.a = 1.0f;
+    arr.markers.push_back(matched);
+  }
 
   target_viz_pub_->publish(arr);
 }
@@ -902,12 +1039,10 @@ std::string ControllerNode::controlLine(
 {
   char buf[256];
   std::snprintf(buf, sizeof(buf),
-    "state=(%.2f,%.2f) yaw=%.2f° v=%.2f | waypoints=%zu | target=%d prog=%d/%zu ld=%.2f "
+    "state=(%.2f,%.2f) yaw=%.2f° v=%.2f | waypoints=%zu "
     "| raw(angle=%.1f° vel=%.1f) | cmd(angle=%.1f° vel=%.1f thr=%.2f)%s",
     vehicle_state_.x, vehicle_state_.y, vehicle_state_.yaw * 180.0 / M_PI,
     vehicle_state_.velocity, waypoints_.size(),
-    pure_pursuit_->targetIndex(), pure_pursuit_->progressIndex(),
-    waypoints_.size(), pure_pursuit_->lookaheadDistance(),
     raw_angle, raw_vel, cmd_angle, cmd_vel, cmd_thr, tag);
   return std::string(buf);
 }

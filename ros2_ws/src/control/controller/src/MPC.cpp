@@ -70,6 +70,7 @@ void MpcReferenceBuilder::setPath(const std::vector<MpcPathPoint> &path, bool te
     }
     if (!path_.empty() && std::hypot(p.x - path_.back().x, p.y - path_.back().y) < 1e-5) {
       path_.back().speed = std::min(path_.back().speed, p.speed);
+      if (std::abs(path_.back().kappa) <= 1e-6) path_.back().kappa = p.kappa;
       continue;
     }
     path_.push_back(p);
@@ -97,6 +98,7 @@ void MpcReferenceBuilder::setPath(const std::vector<MpcPathPoint> &path, bool te
     while (b + 1 < path_.size() && arc_[b] - arc_[i] < cfg_.curvature_window)
       ++b;
     curvature_[i] = (heading_[b] - heading_[a]) / (arc_[b] - arc_[a]);
+    if (std::abs(path_[i].kappa) > 1e-6) curvature_[i] = path_[i].kappa;
     // Keep the raw curvature: check only the portion used by the current
     // prediction, not unrelated distant path points. Never silently clip a bend.
     speed_.push_back(std::min(cfg_.max_speed, path_[i].speed));

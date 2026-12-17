@@ -2,10 +2,9 @@ boundary_detector_node:
   ros__parameters:
     # ==================== 局部在线配对（EXPLORE / 未冻结） ====================
     # 中心线来自蓝色（左）与黄色（右）锥桶配对；红色/橙色不参与。
-    # lookahead 要大于控制器高速前视（7 m/s × 2.0 s = 14 m），
-    # 又不能大到把发夹弯另一侧的锥桶拉进来。
-    lookahead_distance: 15.0                    # m，在线配对使用的锥桶距离
-    desired_velocity: 7.0                       # m/s，航点速度（path_generator 会覆盖）
+    # 覆盖 MPC 8 m 匹配窗与本车当前速度下约 0.5 s 的路径，
+    # 且不能跨过发夹弯对侧锥桶。
+    pairing_distance: 15.0                      # m，在线配对使用的锥桶搜索距离
     local_pairing_min_streak: 3                 # 次，连续短配对多少帧后启用几何兜底
     # 某一侧颜色几乎缺失时，立即改用局部左/右几何配对。
     local_pairing_color_imbalance_ratio: 0.20

@@ -22,6 +22,7 @@ struct MpcConfig {
 };
 struct MpcPathPoint {
   double x, y, speed;
+  double kappa{0.0};  // 有符号曲率(1/m)，左转为正；0 视为未提供，回退差分
 };
 struct MpcReference {
   std::vector<MpcState> states; // N+1, including reference at current time
@@ -36,6 +37,10 @@ public:
   void setPath(const std::vector<MpcPathPoint> &path, bool terminal);
   MpcReference build(const MpcState &measured);
   void reset();
+  const std::vector<MpcPathPoint> &finalPath() const { return path_; }
+  const std::vector<double> &arcLength() const { return arc_; }
+  const std::vector<double> &headings() const { return heading_; }
+  const std::vector<double> &finalSpeed() const { return speed_; }
 
 private:
   MpcConfig cfg_;

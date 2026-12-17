@@ -14,7 +14,6 @@ find_package(Eigen3 REQUIRED)
 
 add_executable(controller_node
   src/controller_node.cpp
-  src/pure_pursuit.cpp
   src/twist_filter.cpp
   src/MPC.cpp
 )

@@ -54,7 +54,11 @@ private:
   autoware_msgs::msg::Lane generateAccelerationPath() const;
   autoware_msgs::msg::Lane generateEbsTestPath() const;
   autoware_msgs::msg::Lane resampleTrackdriveLane(const autoware_msgs::msg::Lane & lane) const;
-  autoware_msgs::msg::Lane extractGlobalTrackdriveHorizon();
+  void smoothTrackdriveLane(autoware_msgs::msg::Lane & lane) const;
+  void assignCurvature(autoware_msgs::msg::Lane & lane) const;
+  bool updateGlobalTrackdriveProgress();
+  double distanceToCachedHorizonEnd() const;
+  autoware_msgs::msg::Lane sliceGlobalTrackdriveHorizon();
   void applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & lane) const;
   void publishTrackdriveLane(
     const autoware_msgs::msg::Lane & source, bool short_source);
@@ -69,8 +73,6 @@ private:
 
   std::string missionName() const;
 
-  void publishVisualization(const autoware_msgs::msg::Lane & lane,
-                            float r, float g, float b);
   void publishTrajectory();
 
   uint8_t mission_mode_{wuta_msgs::msg::MissionState::MISSION_TRACKDRIVE};
@@ -94,6 +96,9 @@ private:
   bool global_trackdrive_lane_ready_{false};
   bool global_progress_ready_{false};
   std::size_t global_progress_index_{0};
+  autoware_msgs::msg::Lane cached_global_horizon_;
+  bool cached_global_horizon_ready_{false};
+  std::size_t cached_global_horizon_end_index_{0};
   uint32_t lap_count_{0};
   double path_confidence_{0.0};
   bool localization_ready_{false};
@@ -127,7 +132,8 @@ private:
   double trackdrive_confidence_slow_threshold_{0.45};
   double trackdrive_confidence_full_threshold_{0.75};
   double trackdrive_confidence_timeout_sec_{0.50};     // s
-  double trackdrive_global_horizon_distance_{40.0};    // m
+  double trackdrive_global_horizon_distance_{120.0};   // m
+  double trackdrive_global_reslice_remaining_distance_{15.0};  // m
   int trackdrive_global_search_points_{24};
   int trackdrive_global_min_points_{20};
   double trackdrive_global_publish_period_sec_{0.10};
@@ -179,7 +185,6 @@ private:
   rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr lap_count_sub_;
 
   rclcpp::Publisher<autoware_msgs::msg::Lane>::SharedPtr waypoints_pub_;
-  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr viz_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr trajectory_viz_pub_;
 };
 

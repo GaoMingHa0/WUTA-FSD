@@ -30,6 +30,19 @@ double longitudinalOffset(
   const double dy = point.y - pose.pose.position.y;
   return std::cos(yaw) * dx + std::sin(yaw) * dy;
 }
+
+bool sameLaneGeometry(
+  const autoware_msgs::msg::Lane & lhs,
+  const autoware_msgs::msg::Lane & rhs)
+{
+  if (lhs.waypoints.size() != rhs.waypoints.size()) return false;
+  for (std::size_t i = 0; i < lhs.waypoints.size(); ++i) {
+    const auto & a = lhs.waypoints[i].pose.pose.position;
+    const auto & b = rhs.waypoints[i].pose.pose.position;
+    if (std::hypot(a.x - b.x, a.y - b.y) > 1e-6) return false;
+  }
+  return true;
+}
 }  // namespace
 
 using State = wuta_msgs::msg::MissionState;
@@ -74,6 +87,9 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     "trackdrive.speed.confidence.timeout_sec", trackdrive_confidence_timeout_sec_);
   trackdrive_global_horizon_distance_ = declare_parameter(
     "trackdrive.global.horizon_distance", trackdrive_global_horizon_distance_);
+  trackdrive_global_reslice_remaining_distance_ = declare_parameter(
+    "trackdrive.global.reslice_remaining_distance",
+    trackdrive_global_reslice_remaining_distance_);
   trackdrive_global_search_points_ = declare_parameter(
     "trackdrive.global.search_points", trackdrive_global_search_points_);
   trackdrive_global_min_points_ = declare_parameter(
@@ -211,9 +227,6 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
 
   waypoints_pub_ = create_publisher<autoware_msgs::msg::Lane>("/planning/final_waypoints", 10);
 
-  viz_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
-    "/planning/final_waypoints_viz", 10);
-
   trajectory_viz_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
     "/planning/driven_trajectory_viz",
     rclcpp::QoS(1).reliable().transient_local());
@@ -327,6 +340,7 @@ void PathGeneratorNode::onGlobalCenterlineReady(
   if (!global_centerline_ready_) {
     global_trackdrive_lane_ready_ = false;
     global_progress_ready_ = false;
+    cached_global_horizon_ready_ = false;
   }
 }
 
@@ -378,6 +392,7 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     last_trackdrive_lane_ready_ = false;
     global_trackdrive_lane_ready_ = false;
     global_progress_ready_ = false;
+    cached_global_horizon_ready_ = false;
   }
 
   if (!trackdriveStateActive()) return;
@@ -389,13 +404,13 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
       skidpad_path_ = skidpad_u_turn_enabled_
         ? generateUTurnTestPath() : generateSkidpadPath();
       transformFixedPath(skidpad_path_, reference);
+      assignCurvature(skidpad_path_);
       skidpad_path_ready_ = true;
     }
     auto lane = skidpad_path_;
     lane.header.stamp    = now();
     lane.header.frame_id = "map";
     waypoints_pub_->publish(lane);
-    publishVisualization(lane, 0.0f, 1.0f, 1.0f);  // cyan for skidpad
   } else if (mission_mode_ == State::MISSION_ACCELERATION) {
     if (!acceleration_path_ready_) {
       if (acceleration_use_cone_direction_) {
@@ -433,26 +448,26 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
       }
       acceleration_path_ = generateAccelerationPath();
       transformFixedPath(acceleration_path_, reference);
+      assignCurvature(acceleration_path_);
       acceleration_path_ready_ = true;
     }
     auto lane = acceleration_path_;
     lane.header.stamp    = now();
     lane.header.frame_id = "map";
     waypoints_pub_->publish(lane);
-    publishVisualization(lane, 1.0f, 0.5f, 0.0f);  // orange for acceleration
   } else if (mission_mode_ == State::MISSION_EBS_TEST) {
     if (!ebs_path_ready_) {
       Anchor reference;
       if (!resolvePathReference(ebs_anchor_frame_, reference)) return;
       ebs_path_ = generateEbsTestPath();
       transformFixedPath(ebs_path_, reference);
+      assignCurvature(ebs_path_);
       ebs_path_ready_ = true;
     }
     auto lane = ebs_path_;
     lane.header.stamp    = now();
     lane.header.frame_id = "map";
     waypoints_pub_->publish(lane);
-    publishVisualization(lane, 0.8f, 0.8f, 0.0f);  // yellow for EBS
   }
 }
 
@@ -479,6 +494,10 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
     msg->waypoints.size() >=
       static_cast<std::size_t>(std::max(3, trackdrive_global_min_points_));
   if (global_centerline_ready_ || closed_map_lane) {
+    if (!sameLaneGeometry(global_trackdrive_lane_, *msg)) {
+      cached_global_horizon_ready_ = false;
+      global_progress_ready_ = false;
+    }
     global_trackdrive_lane_ = *msg;
     global_trackdrive_lane_ready_ = msg->waypoints.size() >= 3;
     if (global_trackdrive_lane_ready_ && pose_ready_) {
@@ -494,6 +513,7 @@ void PathGeneratorNode::publishTrackdriveLane(
   const autoware_msgs::msg::Lane & source, bool short_source)
 {
   auto lane = resampleTrackdriveLane(source);
+  smoothTrackdriveLane(lane);
   applyTrackdriveSpeedProfile(lane);
   const double max_velocity = activeTrackdriveMaxVelocity();
   if (short_source) {
@@ -552,7 +572,6 @@ void PathGeneratorNode::publishTrackdriveLane(
       auto cached_lane = last_trackdrive_lane_;
       cached_lane.header.stamp = now();
       waypoints_pub_->publish(cached_lane);
-      publishVisualization(cached_lane, 0.0f, 0.8f, 0.2f);
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
         "Rejected reverse/no-forward Trackdrive lane (%zu waypoints); holding last valid lane",
         lane.waypoints.size());
@@ -566,20 +585,12 @@ void PathGeneratorNode::publishTrackdriveLane(
   last_trackdrive_lane_ = lane;
   last_trackdrive_lane_ready_ = true;
   waypoints_pub_->publish(lane);
-  publishVisualization(lane, 0.0f, 1.0f, 0.0f);  // green for trackdrive
 }
 
-autoware_msgs::msg::Lane PathGeneratorNode::extractGlobalTrackdriveHorizon()
+bool PathGeneratorNode::updateGlobalTrackdriveProgress()
 {
-  autoware_msgs::msg::Lane horizon;
-  horizon.header = global_trackdrive_lane_.header;
-  horizon.header.stamp = now();
-  horizon.header.frame_id = "map";
   const auto & waypoints = global_trackdrive_lane_.waypoints;
-  if (!pose_ready_ || waypoints.size() < 3) {
-    return horizon;
-  }
-
+  if (!pose_ready_ || waypoints.size() < 3) return false;
   const double yaw = yawFromPose(current_pose_);
   const double heading_x = std::cos(yaw);
   const double heading_y = std::sin(yaw);
@@ -625,10 +636,37 @@ autoware_msgs::msg::Lane PathGeneratorNode::extractGlobalTrackdriveHorizon()
   }
   global_progress_index_ = best_index;
   global_progress_ready_ = true;
+  return true;
+}
 
-  horizon.waypoints.push_back(waypoints[best_index]);
+double PathGeneratorNode::distanceToCachedHorizonEnd() const
+{
+  const auto & waypoints = global_trackdrive_lane_.waypoints;
+  if (!cached_global_horizon_ready_ || waypoints.size() < 3) return 0.0;
+  double distance = 0.0;
+  std::size_t index = global_progress_index_;
+  for (std::size_t step = 0; step < waypoints.size(); ++step) {
+    if (index == cached_global_horizon_end_index_) return distance;
+    const std::size_t next_index = (index + 1) % waypoints.size();
+    const auto & current = waypoints[index].pose.pose.position;
+    const auto & next = waypoints[next_index].pose.pose.position;
+    distance += std::hypot(next.x - current.x, next.y - current.y);
+    index = next_index;
+  }
+  return distance;
+}
+
+autoware_msgs::msg::Lane PathGeneratorNode::sliceGlobalTrackdriveHorizon()
+{
+  autoware_msgs::msg::Lane horizon;
+  horizon.header = global_trackdrive_lane_.header;
+  horizon.header.stamp = now();
+  horizon.header.frame_id = "map";
+  const auto & waypoints = global_trackdrive_lane_.waypoints;
+  const std::size_t start_index = global_progress_index_;
+  horizon.waypoints.push_back(waypoints[start_index]);
   double accumulated_distance = 0.0;
-  std::size_t index = best_index;
+  std::size_t index = start_index;
   const double horizon_distance = std::max(5.0, trackdrive_global_horizon_distance_);
   for (std::size_t step = 1; step < waypoints.size(); ++step) {
     const std::size_t next_index = (index + 1) % waypoints.size();
@@ -641,19 +679,35 @@ autoware_msgs::msg::Lane PathGeneratorNode::extractGlobalTrackdriveHorizon()
       break;
     }
   }
+  cached_global_horizon_end_index_ = index;
   return horizon;
 }
 
 void PathGeneratorNode::publishGlobalTrackdriveHorizon()
 {
-  auto horizon = extractGlobalTrackdriveHorizon();
-  if (horizon.waypoints.size() < 3) {
+  if (!updateGlobalTrackdriveProgress()) {
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 1000,
       "Frozen global centerline has no usable local horizon.");
     return;
   }
-  publishTrackdriveLane(horizon, false);
+  const double remaining = distanceToCachedHorizonEnd();
+  if (!cached_global_horizon_ready_ ||
+      remaining < std::max(0.0, trackdrive_global_reslice_remaining_distance_)) {
+    cached_global_horizon_ = sliceGlobalTrackdriveHorizon();
+    cached_global_horizon_ready_ = true;
+  } else {
+    cached_global_horizon_.header = global_trackdrive_lane_.header;
+    cached_global_horizon_.header.stamp = now();
+    cached_global_horizon_.header.frame_id = "map";
+  }
+  if (cached_global_horizon_.waypoints.size() < 3) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "Frozen global centerline has no usable local horizon.");
+    return;
+  }
+  publishTrackdriveLane(cached_global_horizon_, false);
 }
 
 bool PathGeneratorNode::trackdriveStateActive() const
@@ -779,21 +833,68 @@ autoware_msgs::msg::Lane PathGeneratorNode::resampleTrackdriveLane(
 
     const double yaw = std::atan2(dy, dx);
     const int segments = std::max(1, static_cast<int>(std::ceil(length / spacing)));
-    for (int step = 0; step < segments; ++step) {
+    for (int step = 0; step <= segments; ++step) {
       if (!output.waypoints.empty() && step == 0) continue;
       const double ratio = static_cast<double>(step) / segments;
       append_point(from, x0 + dx * ratio, y0 + dy * ratio, z0 + dz * ratio, yaw);
     }
   }
-
-  const auto & last = input.waypoints.back();
-  const auto & previous = input.waypoints[input.waypoints.size() - 2];
-  const double yaw = std::atan2(
-    last.pose.pose.position.y - previous.pose.pose.position.y,
-    last.pose.pose.position.x - previous.pose.pose.position.x);
-  append_point(last, last.pose.pose.position.x, last.pose.pose.position.y,
-    last.pose.pose.position.z, yaw);
   return output;
+}
+
+void PathGeneratorNode::smoothTrackdriveLane(autoware_msgs::msg::Lane & lane) const
+{
+  auto & waypoints = lane.waypoints;
+  if (waypoints.size() < 3) return;
+  for (int pass = 0; pass < 3; ++pass) {
+    for (std::size_t i = 1; i + 1 < waypoints.size(); ++i) {
+      const auto & previous = waypoints[i - 1].pose.pose.position;
+      const auto & current = waypoints[i].pose.pose.position;
+      const auto & next = waypoints[i + 1].pose.pose.position;
+      waypoints[i].pose.pose.position.x =
+        0.25 * previous.x + 0.50 * current.x + 0.25 * next.x;
+      waypoints[i].pose.pose.position.y =
+        0.25 * previous.y + 0.50 * current.y + 0.25 * next.y;
+    }
+  }
+  for (std::size_t i = 0; i < waypoints.size(); ++i) {
+    const std::size_t prev_index = i == 0 ? 0 : i - 1;
+    const std::size_t next_index = i + 1 >= waypoints.size() ? i : i + 1;
+    const auto & previous = waypoints[prev_index].pose.pose.position;
+    const auto & next = waypoints[next_index].pose.pose.position;
+    const double yaw = std::atan2(next.y - previous.y, next.x - previous.x);
+    waypoints[i].pose.pose.orientation.x = 0.0;
+    waypoints[i].pose.pose.orientation.y = 0.0;
+    waypoints[i].pose.pose.orientation.z = std::sin(yaw * 0.5);
+    waypoints[i].pose.pose.orientation.w = std::cos(yaw * 0.5);
+  }
+}
+
+void PathGeneratorNode::assignCurvature(autoware_msgs::msg::Lane & lane) const
+{
+  const auto & waypoints = lane.waypoints;
+  for (std::size_t i = 0; i < waypoints.size(); ++i) {
+    const std::size_t prev_index = i == 0 ? 0 : i - 1;
+    const std::size_t next_index = i + 1 >= waypoints.size() ? i : i + 1;
+    const auto & prev = waypoints[prev_index].pose.pose.position;
+    const auto & curr = waypoints[i].pose.pose.position;
+    const auto & next = waypoints[next_index].pose.pose.position;
+    const double ax = curr.x - prev.x;
+    const double ay = curr.y - prev.y;
+    const double bx = next.x - curr.x;
+    const double by = next.y - curr.y;
+    const double cx = next.x - prev.x;
+    const double cy = next.y - prev.y;
+    const double a = std::hypot(ax, ay);
+    const double b = std::hypot(bx, by);
+    const double c = std::hypot(cx, cy);
+    double curvature = 0.0;
+    if (a > 1e-3 && b > 1e-3 && c > 1e-3) {
+      curvature = 2.0 * (ax * cy - ay * cx) / (a * b * c);
+    }
+    // 这里的 angular.z 是曲率 κ（1/m），不是横摆角速度 ω（rad/s）；左转为正。
+    lane.waypoints[i].twist.twist.angular.z = curvature;
+  }
 }
 
 void PathGeneratorNode::applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & lane) const
@@ -807,6 +908,7 @@ void PathGeneratorNode::applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & l
   if (lane.waypoints.size() < 3 || max_velocity <= 0.0) {
     for (auto & wp : lane.waypoints) {
       wp.twist.twist.linear.x = max_velocity;
+      wp.twist.twist.angular.z = 0.0;
     }
     return;
   }
@@ -832,15 +934,18 @@ void PathGeneratorNode::applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & l
     const double b = std::hypot(bx, by);
     const double c = std::hypot(cx, cy);
     double target_velocity = max_velocity;
+    double signed_curvature = 0.0;
 
     if (a > 1e-3 && b > 1e-3 && c > 1e-3) {
-      const double double_area = std::abs(ax * cy - ay * cx);
-      const double curvature = 2.0 * double_area / (a * b * c);
+      signed_curvature = 2.0 * (ax * cy - ay * cx) / (a * b * c);
+      const double curvature = std::abs(signed_curvature);
       if (curvature > 1e-4) {
         target_velocity = std::sqrt(lateral_accel / curvature);
       }
     }
 
+    // 这里的 angular.z 是曲率 κ（1/m），不是横摆角速度 ω（rad/s）；左转为正。
+    lane.waypoints[i].twist.twist.angular.z = signed_curvature;
     lane.waypoints[i].twist.twist.linear.x =
       std::clamp(target_velocity, min_velocity, max_velocity);
   }
@@ -1102,35 +1207,6 @@ autoware_msgs::msg::Lane PathGeneratorNode::generateEbsTestPath() const
   return lane;
 }
 
-void PathGeneratorNode::publishVisualization(
-  const autoware_msgs::msg::Lane & lane,
-  float r, float g, float b)
-{
-  visualization_msgs::msg::MarkerArray arr;
-
-  visualization_msgs::msg::Marker line;
-  line.header = lane.header;
-  line.ns     = "planned_path";
-  line.id     = 0;
-  line.type   = visualization_msgs::msg::Marker::LINE_STRIP;
-  line.action = visualization_msgs::msg::Marker::ADD;
-  line.scale.x = 0.08;  // line width
-  line.color.r = r;
-  line.color.g = g;
-  line.color.b = b;
-  line.color.a = 0.9f;
-
-  for (const auto & wp : lane.waypoints) {
-    geometry_msgs::msg::Point p;
-    p.x = wp.pose.pose.position.x;
-    p.y = wp.pose.pose.position.y;
-    p.z = wp.pose.pose.position.z;
-    line.points.push_back(p);
-  }
-  arr.markers.push_back(line);
-  viz_pub_->publish(arr);
-}
-
 void PathGeneratorNode::publishTrajectory()
 {
   if (trajectory_.size() < 2) return;
@@ -1144,7 +1220,7 @@ void PathGeneratorNode::publishTrajectory()
   line.id     = 0;
   line.type   = visualization_msgs::msg::Marker::LINE_STRIP;
   line.action = visualization_msgs::msg::Marker::ADD;
-  line.scale.x = 0.06;  // slightly thinner than planned path
+  line.scale.x = 0.06;
   line.color.r = 1.0f;
   line.color.g = 0.85f;
   line.color.b = 0.0f;

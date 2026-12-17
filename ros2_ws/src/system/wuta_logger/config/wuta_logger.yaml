@@ -1,7 +1,8 @@
 wuta_logger:
   ros__parameters:
     # ==================== 轨迹与控制记录 ====================
-    # 每次运行一个目录：run_dir/trajectory/planned.csv + driven.csv
+    # 每次运行一个目录：run_dir/trajectory/planned.csv + driven.csv + centerline.csv
+    # centerline.csv 只记录 /planning/centerline 的原始中心线（含 EXPLORE 局部线与闭环冻结线）。
     # run_dir 优先取 WUTA_RUN_DIR，其次 record.run_dir，最后按 record.dir 解析。
     record:
       enabled: true
@@ -9,6 +10,7 @@ wuta_logger:
       dir: "wuta_logs/{mission}/{stamp}/trajectory"
       planned_file: planned.csv
       driven_file: driven.csv
+      centerline_file: centerline.csv
       flush_interval_sec: 1.0     # s，落盘刷新周期
       max_mb: 50.0                # MB，单文件超过则分卷
       attach_stamps: true         # 附加车速/指令的源时间戳，供延迟分析
@@ -16,10 +18,10 @@ wuta_logger:
     # ==================== 订阅话题 ====================
     topics:
       waypoints: /planning/final_waypoints
-      centerline: /planning/centerline
-      global_centerline_ready: /planning/global_centerline_ready
       pose: /localization/pose
       velocity: /chcnav/velocity
       command: /control/command
       mission_state: /system/mission_state
       lap_count: /system/lap_count
+      centerline: /planning/centerline
+      centerline_ready: /planning/global_centerline_ready

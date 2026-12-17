@@ -2,7 +2,7 @@ path_generator_node:
   ros__parameters:
     # ==================== RViz 轨迹可视化 ====================
     # 仅平滑并抽稀 RViz 中的定位历史；控制器与建图仍使用原始 /localization/pose
-    # 话题：/planning/final_waypoints_viz（规划轨迹）、/planning/driven_trajectory_viz（实际轨迹）
+    # 话题：/planning/driven_trajectory_viz（实际轨迹）
     driven_trajectory:
       smoothing_alpha: 0.20     # 平滑系数(0~1)，越小越平滑
       min_distance: 0.10        # m，最小采样间距
@@ -43,7 +43,7 @@ path_generator_node:
         brake: { x: 75.0, y: 0.0, yaw: 0.0 }   # 刹车点
         stop:  { x: 160.0, y: 0.0, yaw: 0.0 }   # 停车点
       speed:
-        velocity: 25.0               # m/s，加速目标速度
+        velocity: 27.0               # m/s，加速目标速度
       path:
         spacing: 0.6                  # m，路径点间距
 
@@ -88,8 +88,8 @@ path_generator_node:
           min_velocity: 3.0           # m/s，曲率限速下限
           lateral_accel_limit: 4.0    # m/s^2，曲率限速 a=κv²
         race:                         # 第2/3圈：比赛圈（冻结中心线确认后生效）
-          lap2_max_velocity: 7.0     # m/s，第2圈（lap_count≤1）
-          lap3_max_velocity: 9.0     # m/s，第3圈起（lap_count>1）
+          lap2_max_velocity: 13.0     # m/s，第2圈（lap_count≤1）
+          lap3_max_velocity: 13.0     # m/s，第3圈起（lap_count>1）
           min_velocity: 3.0           # m/s，曲率限速下限（第2/3圈共用）
           lateral_accel_limit: 4.0    # m/s^2，曲率限速（第2/3圈共用）
         launch:                       # 起步限速：进入循迹后前段距离的速度上限
@@ -108,7 +108,8 @@ path_generator_node:
         short_centerline_points: 2    # 源中心线点数低于此值视为短路径
       # ---------- 全局冻结中心线 ----------
       global:
-        horizon_distance: 40.0        # m，冻结环局部地平线长度
+        horizon_distance: 120.0       # m，冻结环局部地平线长度
+        reslice_remaining_distance: 15.0  # m，剩余前瞻低于此值时重切地平线
         search_points: 24             # 进度点有界搜索窗口
         min_points: 20                # 区分冻结闭环与局部 EXPLORE 路径
         publish_period_sec: 0.10      # s，发布周期

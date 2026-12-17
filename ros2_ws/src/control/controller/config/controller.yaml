@@ -1,19 +1,18 @@
-# 控制器参数唯一入口；修改后重启控制器。CAN 通信和执行器标定在 CAN 模块 config。
 controller_node:
   ros__parameters:
-    # ---------- 车辆 ----------
+    # ==================== 公共：车辆参数 ====================
     vehicle:
       wheel_base: 1.614  # m，轴距
-      max_steer_angle: 28.0  # deg，前轮最大转角；控制器与 CAN 接口共用
+      max_steer_angle: 28.0  # deg，前轮最大转角。control 与 can_interface 的数值要保持一致！！！
 
-    # ---------- 控制回路与安全滤波（所有赛项共用）----------
+    # ==================== 公共：控制回路与安全滤波 ====================
     control:
       rate_hz: 50  # Hz，控制回路频率
       max_steering_rate_deg_s: 180.0  # deg/s，转向变化率上限；越小越平滑
       accel_alpha: 1.0  # 加速平滑系数(0~1)；越大加速越跟手
       decel_alpha: 1.0  # 减速响应系数(0~1)；越大减速越跟手
 
-    # ---------- 五维 LTV-MPC ----------
+    # ==================== 公共：五维LTV-MPC ====================
     # 测量与路径位置必须使用同一个质心参考点；速度为车体 X前/Y左。
     # rear_length 暂以轴距一半初始化，实车使用前须测量质心到后轴距离。
     mpc:
@@ -28,11 +27,10 @@ controller_node:
         input: [0.5, 0.2]  # delta(rad), ax(m/s²)，相对参考控制
         increment: [20.0, 1.0]  # 相邻控制量差，首项相对上周期请求
       limits:
-        min_accel: -2.0  # m/s²
-        max_accel: 5.0  # m/s²
-        max_jerk: 5.0  # m/s³
-        max_speed: 15.0  # m/s
-        # 转角及转角速率沿用 vehicle.max_steer_angle/control.max_steering_rate_deg_s
+        min_accel: -2.0  # m/s²，MPC 纵向加速度下限（最大制动减速度）
+        max_accel: 5.0  # m/s²，MPC 纵向加速度上限（最大驱动加速度）
+        max_jerk: 5.0  # m/s³，相邻控制步加速度变化率上限（防加速度突变）
+        max_speed: 17.0  # m/s，控制侧绝对速度上限
       max_lateral_correction: 1.0  # m/s，实测横向速度残差的常值扰动上限
       actuation:
         speed_error_limit: 1.0  # m/s，积分速度请求相对实测纵向速度的最大偏差
@@ -42,28 +40,51 @@ controller_node:
         curvature_window: 1.0  # m，曲率差分半窗口
         path_timeout: 0.5  # s，路径接收超时
       solver:
-        max_iterations: 1500
-        tolerance: 0.002
-        rho: 10.0
-        max_solve_time: 0.015  # s，须小于控制周期
+        max_iterations: 1500  # ADMM 最大迭代次数
+        tolerance: 0.002  # ADMM 原始/对偶残差收敛阈值
+        rho: 5.0  # ADMM 惩罚系数，增大可加快收敛
+        max_solve_time: 0.018  # s，须小于控制周期
 
-    # ---------- 赛项：车检 ----------
+    # ==================== Rviz control 可视化 ====================
+    visualization:
+      enabled: true  # 是否发布 /control/target_viz
+      publish_rate_hz: 10.0  # Hz，可视化发布节流
+      arrow:
+        enabled: false  # 是否显示 MPC 最终路径箭头（path）
+        spacing: 2.0  # m，箭头间距（密度）
+        max_distance: 80.0  # m，从当前匹配点向前的覆盖范围
+        length: 0.70  # m
+        width: 0.36  # m
+        z: 0.05  # m，离地高度，避免与地面 z-fight
+      speed_color:
+        min: 0.0  # m/s，→ 蓝
+        max: 15.0  # m/s，→ 红
+      prediction:
+        enabled: true  # 是否显示 MPC 预测轨迹（prediction）
+        color: [1.0, 0.45, 0.0]  # RGB，预测轨迹颜色
+      matched:
+        radius: 0.15  # m，匹配点球半径
+
+    # ==================== MPC调参指引【重要！必看！】 ====================
+    # 每个赛项的MPC调参只需要写与公共MPC值不同的参数。
+    # MPC 差异覆盖：在对应赛项下增加 mpc: 子块，只写需要覆盖的键，其余继续继承顶层
+    # 例如：
+    #   trackdrive:
+    #     mpc:
+    #       limits:
+    #         max_speed: 9.0
+    # 为什么这么做：ROS 2 参数文件不能写空的 mpc: {}（会把后续键错误并入 mpc），所以这样设计是个妥协。
+
+    # ==================== INSPECTION 车检 ====================
     inspection:
-      throttle: 0.10  # 恒定纵向开度[0,1]，直接下发，不走 PID
+      throttle: 0.10  # 恒定纵向开度[0,1]
       steer_amplitude: 8.0  # deg，前轮正弦转向幅值（方向盘转角 ÷ 转向比）
       steer_period: 6.0  # s，正弦转向周期
-      duration: 27.0  # s，车检时长；赛规 2.8.3 要求 25~30s，与转向周期配成过零收尾
+      duration: 27.0  # s，车检时长；赛规要求 25~30s
 
-    # ---------- 赛项：EBS 测试 ----------
+    # ==================== EBS 无人制动测试 ====================
     ebs:
-      pure_pursuit:
-        lookahead_ratio: 2.0  # 前视 = 车速 × 该系数
-        min_lookahead: 2.0  # m，低速前视下限
-        max_lookahead: 20.0  # m，高速前视上限
-        max_progress_advance: 4  # 单周期最多推进的路径点数
-        terminal_progress_distance: 0.75  # m，终点进度点触发距离
-        course_speed_threshold: 0.5  # m/s，低于此速用 yaw 作航向
-        forward_margin: 0.5  # m，目标点前向接纳门限
+      # MPC特调参数写在这里
       pid:
         kp: 1.0  # 比例增益
         ki: 0.05  # 积分增益
@@ -79,45 +100,44 @@ controller_node:
         position_tolerance: 0.75  # m，距终点位置容差
         speed_threshold: 0.2  # m/s，判定停稳的车速阈值
 
-    # ---------- 赛项：直线加速 ----------
+    # ==================== ACCELERATION 直线加速 ====================
     acceleration:
+      # MPC特调参数写在这里
+      mpc:
+        weights:
+          state: [10.0, 10.0, 5.0, 6.0, 4.0]  # X,Y 提高；psi 12→5；vy 1→6 提供横向阻尼
+          input: [1.5, 0.2]  # 转向绝对代价 0.5→1.5
+          increment: [60.0, 1.0]  # 转向增量惩罚 20→60，抑制打角抖动
+        max_lateral_correction: 0.2  # 1.0→0.2，消除幻影横移（关键项）
+        limits:
+          max_speed: 27.0  # m/s，压到横向稳定边界以下
+          max_accel: 9.0  # m/s²，驱动加速度上限
+          min_accel: -10.0  # m/s²，制动减速度下限
+
       bench_brake:
         inter_stage_delay_sec: 3.0  # s，阶段间等待；直接制动阶段暂停，此参数保留但不参与当前时序
         pre_drive_opening: 0.05  # 制动前的正驱动请求，范围0～0.05；0 为中性等待
         delay_sec: 5.0  # s，GO 放行后的微驱动持续时间；仅 CLI 制动台架模式使用
         hold_sec: 10.0  # s，制动请求保持时间，结束后清零电机目标转矩并暂停
         opening: 0.5  # 向 VCU 请求的制动开度；工控机直接电机报文已注释
-      pure_pursuit:
-        lookahead_ratio: 2.0  # 前视 = 车速 × 该系数
-        min_lookahead: 2.0  # m，低速前视下限
-        max_lookahead: 20.0  # m，高速前视上限
-        max_progress_advance: 4  # 单周期最多推进的路径点数
-        terminal_progress_distance: 0.5  # m，终点进度点触发距离
-        course_speed_threshold: 0.5  # m/s，低于此速用 yaw 作航向
-        forward_margin: 0.5  # m，目标点前向接纳门限
       pid:
-        kp: 1.0 # 比例增益
+        kp: 1.0  # 比例增益
         ki: 0.10  # 积分增益
         kd: 0.1  # 微分增益
         stop_clear_eps: 0.05  # m/s，目标速度低于此值开始消积分
         stop_clear_speed: 0.5  # m/s，车速低于此值才允许消积分
         integral_limit: 1.0  # 积分项钳位
       throttle:
-        max_opening: 1.0 # 最大驱动开度，范围0～1
+        max_opening: 1.0  # 最大驱动开度，范围0～1
       brake:
         max_opening: 1.0  # 最大制动开度，范围0～1
       finish:
         position_tolerance: 0.5  # m，距终点位置容差
         speed_threshold: 0.2  # m/s，判定停稳的车速阈值
 
-    # ---------- 赛项：八字绕环 ----------
+    # ==================== SKIDPAD 八字绕环 ====================
     skidpad:
-      pure_pursuit:
-        lookahead: 2.5  # m，固定前视距离
-        max_progress_advance: 4  # 单周期最多推进的路径点数
-        terminal_progress_distance: 0.75  # m，终点进度点触发距离
-        course_speed_threshold: 0.5  # m/s，低于此速用 yaw 作航向
-        forward_margin: 0.5  # m，目标点前向接纳门限
+      # MPC特调参数写在这里
       pid:
         kp: 1.0  # 比例增益
         ki: 0.05  # 积分增益
@@ -133,22 +153,13 @@ controller_node:
         position_tolerance: 1.0  # m，距终点位置容差（SIM 制动过冲约 0.78 m）
         speed_threshold: 0.1  # m/s，判定停稳的车速阈值
 
-    # ---------- 赛项：高速循迹 ----------
+    # ==================== TRACKDRIVE 高速循迹 ====================
     trackdrive:
-      pure_pursuit:
-        min_lookahead: 2.5  # m，急弯前视下限
-        max_lookahead: 6.0  # m，直线前视上限
-        max_progress_advance: 4  # 单周期最多推进的路径点数
-        terminal_progress_distance: 0.75  # m，终点进度点触发距离
-        course_speed_threshold: 0.5  # m/s，低于此速用 yaw 作航向
-        forward_margin: 0.5  # m，目标点前向接纳门限
-        dynamic_lookahead: true  # 按前方曲率自适应前视
-        curvature_preview_distance: 12.0  # m，前方曲率检查长度
-        straight_curvature: 0.03  # 1/m，超过开始缩短前视
-        corner_curvature: 0.16  # 1/m，达到即用最小前视
-        lookahead_rate_limit: 3.0  # m/s，前视变化率上限
-        curvature_percentile: 0.75  # 曲率抗噪分位(0~1)
-        curvature_peak_factor: 0.6  # 峰值曲率权重(0~1)
+      # MPC特调参数写在这里
+      mpc:
+        max_lateral_correction: 0.3  # 1.0→0.3，抑制幻影横移
+        limits:
+          min_accel: -4.0  # 公共 -2 制动余量不足；弯前需减速
       pid:
         kp: 1.0  # 比例增益
         ki: 0.05  # 积分增益
@@ -160,4 +171,3 @@ controller_node:
         max_opening: 1.0  # 最大驱动开度，范围0～1
       brake:
         max_opening: 1.0  # 最大制动开度，范围0～1
-      target_loss_hold_time: 0.5  # s，无前向目标时保持上一指令的时长

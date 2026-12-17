@@ -2,6 +2,8 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <chrono>
+#include <set>
+#include <string>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -12,7 +14,6 @@
 
 #include "wuta_msgs/msg/mission_state.hpp"
 #include "controller/vehicle_state.hpp"
-#include "controller/pure_pursuit.hpp"
 #include "controller/twist_filter.hpp"
 #include "controller/speed_pid.hpp"
 #include "controller/MPC.hpp"
@@ -28,7 +29,7 @@ public:
 private:
   struct MissionConfig
   {
-    PurePursuit::Config pp;
+    MpcConfig mpc;
     double pid_kp{1.0};
     double pid_ki{0.05};
     double pid_kd{0.1};
@@ -40,6 +41,23 @@ private:
     bool   has_finish{false};
     double finish_position_tolerance{0.75};
     double finish_speed_threshold{0.2};
+  };
+
+  struct VisualizationConfig
+  {
+    bool enabled{true};
+    double publish_rate_hz{10.0};
+    bool arrow_enabled{true};
+    bool prediction_enabled{true};
+    double arrow_spacing{2.0};
+    double arrow_max_distance{60.0};
+    double arrow_length{0.70};
+    double arrow_width{0.36};
+    double arrow_z{0.05};
+    double speed_color_min{0.0};
+    double speed_color_max{15.0};
+    double prediction_color[3]{1.0, 0.45, 0.0};
+    double matched_radius{0.15};
   };
 
   void onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
@@ -54,14 +72,19 @@ private:
   void publishBenchCommand(double throttle_brake = 0.0, uint8_t target = 0);
   void finishInspection();
   bool isSamePath(const std::vector<autoware_msgs::msg::Waypoint> & candidate) const;
-  double trackdriveLookahead(const rclcpp::Time & loop_time);
   void publishMissionComplete();
   void publishZeroCommand(const char * tag = "");
   std::string controlLine(double raw_angle, double raw_vel,
                           double cmd_angle, double cmd_vel, double cmd_thr,
                           const char * tag);
 
-  void loadMissionConfig();
+  MpcConfig loadMpcConfig(const std::string & prefix, const MpcConfig & base,
+                          double wheel_base, double max_steer_angle_rad,
+                          double max_steer_rate_rad_s,
+                          std::set<std::string> & declared_keys);
+  void loadMissionConfig(MpcConfig base, double wheel_base, double max_steer_angle_rad,
+                         double max_steer_rate_rad_s, std::set<std::string> & mpc_keys);
+  void loadVisualizationConfig();
   void applyMissionConfig(uint8_t mission_mode);
   const MissionConfig & configFor(uint8_t mission_mode) const;
 
@@ -71,9 +94,12 @@ private:
   double computeSpeedPid(double target_speed);
   double computeThrottleBrake(double target_speed);
 
-  void publishVisualization(double target_x, double target_y);
+  void publishVisualization(const MpcReferenceBuilder & builder,
+                            const MpcReference & reference,
+                            const MpcResult & result);
+  void publishPredictionDeleteAll();
+  void publishPathDeleteAll();
 
-  std::unique_ptr<PurePursuit>  pure_pursuit_;
   std::unique_ptr<TwistFilter>  twist_filter_;
 
   MpcConfig mpc_config_;
@@ -86,6 +112,7 @@ private:
   double mpc_speed_error_limit_{1.0};
   double mpc_path_timeout_{0.5};
   bool mpc_velocity_in_map_{false};
+  double mpc_progress_{0.0};
   rclcpp::Time last_waypoints_time_;
 
   // 各赛项独立调参
@@ -93,20 +120,9 @@ private:
   MissionConfig ebs_cfg_;
   MissionConfig skidpad_cfg_;
   MissionConfig trackdrive_cfg_;
-  double skidpad_lookahead_{2.5};  // 八字固定前视 m
 
-  bool   trackdrive_dynamic_lookahead_{true};
-  double trackdrive_lookahead_{5.0};
-  double trackdrive_min_lookahead_{3.0};
-  double trackdrive_curvature_preview_distance_{12.0};
-  double trackdrive_straight_curvature_{0.03};
-  double trackdrive_corner_curvature_{0.16};
-  double trackdrive_lookahead_rate_limit_{3.0};
-  double curvature_percentile_{0.75};
-  double curvature_peak_factor_{0.6};
-  double filtered_trackdrive_lookahead_{5.0};
-  rclcpp::Time last_trackdrive_lookahead_time_;
-  double trackdrive_target_loss_hold_time_{0.5};
+  VisualizationConfig visualization_cfg_;
+  rclcpp::Time last_visualization_time_;
 
   VehicleState vehicle_state_;
   std::vector<autoware_msgs::msg::Waypoint> waypoints_;
@@ -144,9 +160,6 @@ private:
   double bench_opening_{0.5};
   std::chrono::steady_clock::time_point bench_started_at_;
   std::chrono::steady_clock::time_point bench_state_received_at_;
-  ControlCommand last_valid_trackdrive_cmd_;
-  rclcpp::Time last_valid_trackdrive_cmd_time_;
-  bool last_valid_trackdrive_cmd_ready_{false};
 
   double inspection_throttle_{0.05};   // 车检恒定纵向开度[0,1]
   double inspection_steer_amp_{6.0};     // deg，前轮正弦转向幅值

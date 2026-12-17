@@ -66,8 +66,7 @@ private:
   bool global_centerline_ready_{false};
   double global_centerline_confidence_{0.0};
 
-  double lookahead_distance_{15.0};  // m — how far ahead to plan
-  double desired_velocity_{7.0};     // m/s — default, overridden by path_generator
+  double pairing_distance_{15.0};  // m — online cone pairing/planning search range
   int local_pairing_min_streak_{10}; // cycles before geometry-only pairing is allowed
   double local_pairing_color_imbalance_ratio_{0.20};
   int delaunay_min_waypoints_{5};     // reject short fallback paths that can reverse in tight turns
