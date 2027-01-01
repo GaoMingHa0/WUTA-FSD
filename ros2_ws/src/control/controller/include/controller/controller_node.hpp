@@ -9,6 +9,7 @@
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/u_int8.hpp>
+#include <std_msgs/msg/u_int32.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <autoware_msgs/msg/lane.hpp>
 #include <autoware_msgs/msg/command.hpp>
@@ -70,6 +71,7 @@ private:
   bool checkDeadlines(const rclcpp::Time & t);
   void controlLoop();
   void runMpc(const rclcpp::Time & loop_time);
+  bool handleTrackdriveStop(const std::vector<MpcPathPoint> & path);
   void runInspection();
   void runBrakeBench();
   void publishBenchCommand(double throttle_brake = 0.0, uint8_t target = 0);
@@ -139,6 +141,10 @@ private:
   uint8_t mission_mode_{wuta_msgs::msg::MissionState::MISSION_TRACKDRIVE};
   uint8_t state_{wuta_msgs::msg::MissionState::IDLE};
   bool mission_complete_{false};
+  uint32_t lap_count_{0};
+  uint32_t trackdrive_finish_laps_{0};
+  int64_t velocity_stamp_ns_{0};
+  int64_t stopped_since_ns_{0};
   bool brake_bench_mode_{false};
   bool bench_state_matches_{true};
   bool bench_armed_{false};
@@ -190,6 +196,7 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr vel_sub_;
   rclcpp::Subscription<autoware_msgs::msg::Lane>::SharedPtr waypoints_sub_;
   rclcpp::Subscription<wuta_msgs::msg::MissionState>::SharedPtr mission_sub_;
+  rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr lap_count_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_sub_, drive_sub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr emergency_pub_;
 

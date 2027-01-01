@@ -27,3 +27,4 @@ uint8 mission_mode
 uint8 localization_mode
 string description
 bool brake_bench_mode   # 本次运行仅允许直线加速档位的静态制动台架动作
+uint32 trackdrive_finish_laps  # 高速循迹规定完成圈数

@@ -538,7 +538,7 @@ def test_localization_manager_trackdrive_lap_count(ros, rotation_deg):
     assert laps[-1].data == 1
 
 
-def test_mission_finishes_on_formal_lap_count(ros):
+def test_mission_requires_formal_lap_and_stop_confirmation(ros):
     inputs = MissionInputs(ros, {'trackdrive_finish_laps': 1})
     laps = ros.publisher(UInt32, 'lap', latched=True)
     states = inputs.states
@@ -549,7 +549,16 @@ def test_mission_finishes_on_formal_lap_count(ros):
         inputs.send()
         laps.publish(UInt32(data=1))
 
-    ros.wait(lambda: states and states[-1].state == MissionState.FINISH, send)
+    complete = ros.publisher(Bool, 'complete')
+    ros.wait(lambda: complete.get_subscription_count(), inputs.send)
+    assert states[-1].trackdrive_finish_laps == 1
+    complete.publish(Bool(data=True))
+    ros.spin()
+    assert states[-1].state == MissionState.EXPLORE
+    ros.wait(lambda: 'lap=1 ' in states[-1].description, send)
+    assert states[-1].state == MissionState.EXPLORE
+    complete.publish(Bool(data=True))
+    ros.wait(lambda: states[-1].state == MissionState.FINISH, inputs.send)
 
 
 @pytest.mark.parametrize('left_color,expected_quality', [('red', True), ('yellow', False)])

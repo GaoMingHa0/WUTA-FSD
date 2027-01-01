@@ -106,6 +106,10 @@ path_generator_node:
         min_forward_target: 0.5       # m，拒绝局部反向中心线
         full_speed_forward_distance: 5.0  # m，路径越长允许速度越高（min→max 渐增）
         short_centerline_points: 2    # 源中心线点数低于此值视为短路径
+      # ---------- 终点锚点 ----------
+      anchor:
+        brake: 0.0                   # m，冲线后制动起点弧长
+        stop: 10.0                   # m，冲线后停车点弧长
       # ---------- 全局冻结中心线 ----------
       global:
         horizon_distance: 120.0       # m，冻结环局部地平线长度

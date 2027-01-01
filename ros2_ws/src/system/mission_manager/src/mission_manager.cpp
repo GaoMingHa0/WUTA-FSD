@@ -16,8 +16,8 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
   brake_bench_mode_ = declare_parameter("brake_bench_mode", false);
   manual_record_mode_ = declare_parameter("manual_record_mode", false);
   if (manual_record_mode_ && brake_bench_mode_) throw std::invalid_argument("manual record conflicts with brake bench");
-  trackdrive_finish_laps_ = declare_parameter(
-    "trackdrive_finish_laps", trackdrive_finish_laps_);
+  trackdrive_finish_laps_ = std::max<int64_t>(1, declare_parameter(
+    "trackdrive_finish_laps", trackdrive_finish_laps_));
 
   check_lidar_ = declare_parameter("check_lidar", check_lidar_);
   check_imu_ = declare_parameter("check_imu", check_imu_);
@@ -310,6 +310,7 @@ void MissionManager::publishState()
   msg.mission_mode    = mission_mode_;
   msg.localization_mode = localization_mode_;
   msg.brake_bench_mode = brake_bench_mode_;
+  msg.trackdrive_finish_laps = trackdrive_finish_laps_;
   msg.description = "lap=" + std::to_string(lap_count_) +
     " mode_selected=" + std::to_string(mode_selected_) +
     " go_count=" + std::to_string(go_received_count_) +
@@ -356,20 +357,6 @@ void MissionManager::onLapCount(const std_msgs::msg::UInt32::SharedPtr msg)
 {
   lap_count_ = msg->data;
   advanceRaceWhenReady();
-
-  if (mission_mode_ != State::MISSION_TRACKDRIVE) return;
-  if (current_state_ != State::EXPLORE &&
-      current_state_ != State::MAPPING_DONE &&
-      current_state_ != State::RACE)
-  {
-    return;
-  }
-  if (lap_count_ >= static_cast<uint32_t>(std::max(1, trackdrive_finish_laps_)))
-  {
-    RCLCPP_INFO(
-      get_logger(), "Trackdrive finish: %u laps reached.", lap_count_);
-    transitionTo(State::FINISH);
-  }
 }
 
 void MissionManager::onEmergency(const std_msgs::msg::Bool::SharedPtr msg)
@@ -438,10 +425,8 @@ void MissionManager::onMissionComplete(const std_msgs::msg::Bool::SharedPtr msg)
     return;
   }
   if (mission_mode_ == State::MISSION_TRACKDRIVE) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "Ignoring external Trackdrive completion; /system/lap_count owns the finish.");
-    return;
+    if (!driving() || lap_count_ < static_cast<uint32_t>(trackdrive_finish_laps_)) return;
+    checkRuntime();
   }
   if (current_state_ == State::EXPLORE || current_state_ == State::MAPPING_DONE ||
       current_state_ == State::RACE) {

@@ -70,7 +70,12 @@ private:
   double activeTrackdriveMinVelocity() const;
   double activeTrackdriveLateralAccelLimit() const;
   double currentTrackdriveConfidence() const;
+  double trackdriveConfidenceCap() const;
   void updateTrackdriveLaunchDistance(const geometry_msgs::msg::PoseStamped & pose);
+  void publishFinishPath();
+  autoware_msgs::msg::Lane buildTrackdriveFinishPath(
+    const autoware_msgs::msg::Lane & source, bool closed) const;
+  bool trackdriveFinishRequired() const;
 
   std::string missionName() const;
 
@@ -92,6 +97,10 @@ private:
   bool ebs_path_ready_{false};
   wuta_tools::Freshness local_line_time_;
   autoware_msgs::msg::Lane global_trackdrive_lane_;
+  autoware_msgs::msg::Lane local_trackdrive_lane_;
+  autoware_msgs::msg::Lane trackdrive_finish_path_;
+  uint32_t trackdrive_finish_laps_{0};
+  geometry_msgs::msg::PoseStamped finish_origin_;
   bool global_centerline_ready_{false};
   bool global_trackdrive_lane_ready_{false};
   bool global_progress_ready_{false};
@@ -138,6 +147,8 @@ private:
   int trackdrive_global_search_points_{24};
   int trackdrive_global_min_points_{20};
   double trackdrive_global_publish_period_sec_{0.10};
+  double trackdrive_finish_brake_{0.0};
+  double trackdrive_finish_stop_{25.0};
 
   Anchor map_origin_{0.0, 0.0, 0.0};
 

@@ -96,6 +96,14 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     "trackdrive.global.min_points", trackdrive_global_min_points_);
   trackdrive_global_publish_period_sec_ = declare_parameter(
     "trackdrive.global.publish_period_sec", trackdrive_global_publish_period_sec_);
+  trackdrive_finish_brake_ = declare_parameter(
+    "trackdrive.anchor.brake", trackdrive_finish_brake_);
+  trackdrive_finish_stop_ = declare_parameter(
+    "trackdrive.anchor.stop", trackdrive_finish_stop_);
+  if (!(trackdrive_finish_brake_ >= 0.0 && trackdrive_finish_brake_ < trackdrive_finish_stop_ &&
+        std::isfinite(trackdrive_finish_stop_))) {
+    throw std::invalid_argument("Expected 0 <= trackdrive.anchor.brake < trackdrive.anchor.stop");
+  }
 
   map_origin_.x = declare_parameter("map_origin.x", map_origin_.x);
   map_origin_.y = declare_parameter("map_origin.y", map_origin_.y);
@@ -318,6 +326,11 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
     }
   }
 
+  if (trackdriveFinishRequired()) {
+    publishFinishPath();
+    return;
+  }
+
   if (global_trackdrive_lane_ready_ && referenceReady() &&
       !global_publish_time_.alive(std::max(0.02, trackdrive_global_publish_period_sec_))) {
     publishGlobalTrackdriveHorizon();
@@ -361,6 +374,7 @@ void PathGeneratorNode::onLapCount(
   const std_msgs::msg::UInt32::SharedPtr msg)
 {
   lap_count_ = msg->data;
+  if (trackdriveFinishRequired()) publishFinishPath();
 }
 
 void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
@@ -374,6 +388,7 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
   const bool mission_changed = msg->mission_mode != mission_mode_;
   mission_mode_  = msg->mission_mode;
   system_state_  = msg->state;
+  trackdrive_finish_laps_ = msg->trackdrive_finish_laps;
   if (!was_active && trackdriveStateActive()) {
     skidpad_path_ready_ = false;
     acceleration_path_ready_ = false;
@@ -382,8 +397,11 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
 
   if (mission_changed || entering_idle) {
     acceleration_direction_.waypoints.clear();
-  }
-  if (mission_changed) {
+    finish_origin_ = geometry_msgs::msg::PoseStamped{};
+    trackdrive_finish_path_ = autoware_msgs::msg::Lane{};
+    local_trackdrive_lane_ = autoware_msgs::msg::Lane{};
+    local_line_time_.reset();
+    lap_count_ = 0;
     skidpad_path_ready_ = false;
     acceleration_path_ready_ = false;
     ebs_path_ready_ = false;
@@ -483,6 +501,7 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
     return;
   }
   if (mission_mode_ != State::MISSION_TRACKDRIVE) return;
+  if (!trackdrive_finish_path_.waypoints.empty()) return;
   if (!trackdriveStateActive() || msg->header.frame_id != "map" || msg->waypoints.size() < 2) return;
   for (const auto & waypoint : msg->waypoints) {
     const auto & p = waypoint.pose.pose.position;
@@ -502,6 +521,10 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
     }
     global_trackdrive_lane_ = *msg;
     global_trackdrive_lane_ready_ = msg->waypoints.size() >= 3;
+    if (trackdriveFinishRequired()) {
+      publishFinishPath();
+      return;
+    }
     if (global_trackdrive_lane_ready_ && referenceReady()) {
       publishGlobalTrackdriveHorizon();
     }
@@ -511,7 +534,120 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
   const auto & stamp = msg->header.stamp;
   if (!referenceReady() || stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
       !local_line_time_.accept(rclcpp::Time(stamp), now())) return;
+  local_trackdrive_lane_ = *msg;
+  if (trackdriveFinishRequired()) {
+    publishFinishPath();
+    return;
+  }
   publishTrackdriveLane(*msg, short_centerline);
+}
+
+bool PathGeneratorNode::trackdriveFinishRequired() const
+{
+  return mission_mode_ == State::MISSION_TRACKDRIVE && trackdriveStateActive() &&
+    trackdrive_finish_laps_ != 0 && lap_count_ >= trackdrive_finish_laps_;
+}
+
+void PathGeneratorNode::publishFinishPath()
+{
+  if (!referenceReady()) return;
+  if (finish_origin_.header.frame_id.empty()) finish_origin_ = current_pose_;
+  if (trackdrive_finish_path_.waypoints.empty()) {
+    if (global_trackdrive_lane_ready_) {
+      trackdrive_finish_path_ = buildTrackdriveFinishPath(global_trackdrive_lane_, true);
+    } else if (local_line_time_.fresh(now())) {
+      trackdrive_finish_path_ = buildTrackdriveFinishPath(local_trackdrive_lane_, false);
+    }
+  }
+  auto lane = trackdrive_finish_path_;
+  const double cap = trackdriveConfidenceCap();
+  for (auto & wp : lane.waypoints) {
+    wp.twist.twist.linear.x = std::min(cap, wp.twist.twist.linear.x);
+  }
+  lane.header.stamp = now();
+  waypoints_pub_->publish(lane);
+}
+
+autoware_msgs::msg::Lane PathGeneratorNode::buildTrackdriveFinishPath(
+  const autoware_msgs::msg::Lane & source, bool closed) const
+{
+  autoware_msgs::msg::Lane output;
+  output.header.frame_id = "map";
+  // 从冲线前几个顶点展开闭环，避免在接缝处截断或重置曲率。
+  auto geometry = source;
+  if (closed) {
+    auto & ring = geometry.waypoints;
+    const auto distance = [this](const auto & wp) {
+      const auto & p = wp.pose.pose.position;
+      return std::hypot(p.x - finish_origin_.pose.position.x, p.y - finish_origin_.pose.position.y);
+    };
+    const auto nearest = std::min_element(ring.begin(), ring.end(),
+      [&](const auto & a, const auto & b) {return distance(a) < distance(b);});
+    const auto start = (nearest - ring.begin() + ring.size() - std::min<std::size_t>(4, ring.size()/2)) % ring.size();
+    std::rotate(ring.begin(), ring.begin() + start, ring.end());
+    ring.push_back(ring.front());
+  }
+  auto lane = resampleTrackdriveLane(geometry);
+  smoothTrackdriveLane(lane);
+  applyTrackdriveSpeedProfile(lane);
+  const auto & points = lane.waypoints;
+  if (points.size() < 2) return output;
+  const auto & position = finish_origin_.pose.position;
+  const double yaw = yawFromPose(finish_origin_);
+  std::size_t best = 0;
+  double best_distance = std::numeric_limits<double>::max();
+  double best_ratio = 0.0;
+  const std::size_t segments = points.size() - 1;
+  for (std::size_t i = 0; i < segments; ++i) {
+    const auto & a = points[i].pose.pose.position;
+    const auto & b = points[i + 1].pose.pose.position;
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    const double length2 = dx * dx + dy * dy;
+    if (length2 < 1e-9 || dx * std::cos(yaw) + dy * std::sin(yaw) <= 0.0) continue;
+    const double ratio = std::clamp(
+      ((position.x - a.x) * dx + (position.y - a.y) * dy) / length2, 0.0, 1.0);
+    const double x = a.x + ratio * dx, y = a.y + ratio * dy;
+    const double distance = std::hypot(position.x-x, position.y-y);
+    if (distance < best_distance) { best_distance = distance; best = i; best_ratio = ratio; }
+  }
+  if (best_distance > 2.0) return output;
+  const double brake = trackdrive_finish_brake_, stop = trackdrive_finish_stop_;
+  const double cap = trackdriveConfidenceCap();
+  double brake_speed = 0.0;
+  double walked = 0.0;
+  for (std::size_t i = best; i < segments; ++i) {
+    const auto & a = points[i].pose.pose.position;
+    const auto & b = points[i + 1].pose.pose.position;
+    const double length = std::hypot(b.x - a.x, b.y - a.y);
+    if (length < 1e-6) continue;
+    if (i == best) walked = -best_ratio * length;
+    const double end = walked + length;
+    const auto append = [&](double s) {
+      const double t = std::clamp((s - walked) / length, 0.0, 1.0);
+      auto wp = points[i];
+      wp.pose.pose.position.x += t * (b.x - a.x);
+      wp.pose.pose.position.y += t * (b.y - a.y);
+      double & v = wp.twist.twist.linear.x;
+      v = std::min(cap, v + t * (points[i + 1].twist.twist.linear.x - v));
+      if (s <= brake) {
+        brake_speed = v;
+      } else {
+        const double limit = brake_speed * std::sqrt((stop - s) / (stop - brake));
+        v = std::min({v, limit, output.waypoints.back().twist.twist.linear.x});
+      }
+      output.waypoints.push_back(wp);
+    };
+    if (i == best) append(0.0);
+    if (brake > std::max(0.0, walked) && brake < end) append(brake);
+    if (end >= stop - 1e-6) {
+      append(stop);
+      assignCurvature(output);
+      return output;
+    }
+    if (end > 1e-6) append(end);
+    walked = end;
+  }
+  return autoware_msgs::msg::Lane{};
 }
 
 void PathGeneratorNode::publishTrackdriveLane(
@@ -544,21 +680,7 @@ void PathGeneratorNode::publishTrackdriveLane(
     activeTrackdriveMinVelocity() +
     distance_ratio * (max_velocity - activeTrackdriveMinVelocity());
 
-  const double confidence = currentTrackdriveConfidence();
-  const double slow_threshold = std::clamp(
-    trackdrive_confidence_slow_threshold_, 0.0, 1.0);
-  const double full_threshold = std::max(
-    slow_threshold + 1e-3,
-    std::clamp(trackdrive_confidence_full_threshold_, 0.0, 1.0));
-  const double confidence_scale = std::clamp(
-    (confidence - slow_threshold) / (full_threshold - slow_threshold), 0.0, 1.0);
-  const double confidence_cap =
-    std::clamp(trackdrive_degraded_velocity_, 0.0, max_velocity) +
-    confidence_scale * (
-      max_velocity - std::clamp(
-        trackdrive_degraded_velocity_, 0.0, max_velocity));
-  const double safety_cap = std::min(distance_cap, confidence_cap);
-  double effective_cap = safety_cap;
+  double effective_cap = std::min(distance_cap, trackdriveConfidenceCap());
   if (trackdrive_launch_active_ &&
       trackdrive_launch_traveled_ < std::max(0.0, trackdrive_launch_distance_) &&
       trackdrive_launch_velocity_ > 0.0)
@@ -570,6 +692,10 @@ void PathGeneratorNode::publishTrackdriveLane(
       std::min(waypoint.twist.twist.linear.x, effective_cap);
   }
 
+  if (!lane.waypoints.empty() && lane.waypoints.back().twist.twist.linear.x <= 0.0) {
+    waypoints_pub_->publish(autoware_msgs::msg::Lane{});
+    return;
+  }
   if (!trackdriveLaneHasForwardTarget(lane)) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
       "Rejected reverse/no-forward Trackdrive lane (%zu waypoints)", lane.waypoints.size());
@@ -739,6 +865,17 @@ double PathGeneratorNode::activeTrackdriveLateralAccelLimit() const
   return system_state_ == State::RACE
     ? std::max(0.1, trackdrive_race_lateral_accel_limit_)
     : std::max(0.1, trackdrive_explore_lateral_accel_limit_);
+}
+
+double PathGeneratorNode::trackdriveConfidenceCap() const
+{
+  const double slow = std::clamp(trackdrive_confidence_slow_threshold_, 0.0, 1.0);
+  const double full = std::max(slow + 1e-3,
+    std::clamp(trackdrive_confidence_full_threshold_, 0.0, 1.0));
+  const double scale = std::clamp((currentTrackdriveConfidence() - slow) / (full - slow), 0.0, 1.0);
+  const double maximum = activeTrackdriveMaxVelocity();
+  const double minimum = std::clamp(trackdrive_degraded_velocity_, 0.0, maximum);
+  return minimum + scale * (maximum - minimum);
 }
 
 double PathGeneratorNode::currentTrackdriveConfidence() const

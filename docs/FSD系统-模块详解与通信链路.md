@@ -333,7 +333,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | 订阅 | `/planning/global_centerline_ready` | latched |
 | 订阅 | `/planning/path_confidence` | latched，映射速度帽 |
 | 订阅 | `/system/localization_ready` + `/system/localization_confidence` | 门控与降速 |
-| 订阅 | `/system/lap_count` | 第 2/3 圈限速切换 |
+| 订阅 | `/system/lap_count` | 第 2/3 圈限速切换、正式圈数达标后切换停车路径 |
 | 发布 | `/planning/final_waypoints` | `Lane`，`linear.x` 为目标速度、`angular.z` 为有符号曲率 κ |
 | 发布 | `/planning/driven_trajectory_viz` | `MarkerArray`（最终路径统一由控制侧 `/control/target_viz` 绘制） |
 
@@ -343,7 +343,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 | 赛项 | 路径来源 | 发布节奏 | 速度 |
 | --- | --- | --- | --- |
-| `TRACKDRIVE` | 全局冻结中心线的局部地平线（`horizon_distance = 120 m`，剩余不足 `reslice_remaining_distance = 15 m` 时迟滞重切，有界搜索 24 点） | `publish_period_sec = 0.10` | 探索圈 6.0 m/s、第 2 圈 7.0 m/s、第 3 圈起 9.0 m/s，`min_velocity = 3.0`，曲率限速 a=4.0 |
+| `TRACKDRIVE` | 全局冻结中心线的局部地平线（`horizon_distance = 120 m`，剩余不足 `reslice_remaining_distance = 15 m` 时迟滞重切，有界搜索 24 点） | `publish_period_sec = 0.10` | 探索圈 6.0 m/s、比赛圈上限 13.0 m/s（停车前），`min_velocity = 3.0`，曲率限速 a=4.0 |
 | `SKIDPAD` | 固定八字几何（半径 9.125、每圈 72 点、交叉点 x=15、y=0）或 U-turn 测试替身 | 随 mission_state（10 Hz）重发 | 7.5 m/s |
 | `ACCELERATION` | 固定直线（入口 0、制动/停止点按赛道配置），可选锥桶方向锚 `use_cone_direction` | 10 Hz 重发 | 25.0 m/s（MPC 侧按 `max_speed` 截断） |
 | `EBS_TEST` | 固定直线（入口 0.3、测速点 25、停止点 35） | 10 Hz 重发 | 12.0 m/s |
@@ -352,6 +352,8 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 <!--editor-kit-table-meta=%7B%22version%22%3A1%2C%22cells%22%3A%5B%7B%22row%22%3A3%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E5%9B%BA%E5%AE%9A%E7%9B%B4%E7%BA%BF%EF%BC%88%E5%85%A5%E5%8F%A3%200%E3%80%81%E5%88%B6%E5%8A%A8%2F%E5%81%9C%E6%AD%A2%E7%82%B9%E6%8C%89%E8%B5%9B%E9%81%93%E9%85%8D%E7%BD%AE%EF%BC%89%EF%BC%8C%E5%8F%AF%E9%80%89%E9%94%A5%E6%A1%B6%E6%96%B9%E5%90%91%E9%94%9A%20%22%7D%2C%7B%22insert%22%3A%22use_cone_direction%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%5D%7D-->
 
 **速度规划**（`TRACKDRIVE` 核心）：重采样（0.5 m）补端点后做三遍三点平滑（端点固定，只在这一处平滑），先算有符号曲率 `κ`，按 `v = sqrt(a_lat/|κ|)` 限速，再与 `max_velocity` 取小、与 `min_velocity` 取大；随后叠三层帽子——起步限速（前 5 m 内 3.0 m/s）、短中心线/低置信度（`degraded_velocity = 3.0`）、置信度线性插值（`slow_threshold 0.45 ~ full_threshold 0.75`）。有符号 `κ` 写入每个航点的 `twist.angular.z` 供 MPC 直接使用（固定几何路径在生成后统一计算一次）；`linear.x` 是唯一目标速度来源。
+
+**Trackdrive 终圈停车**：仅当正式 `/system/lap_count` 达到 `MissionState.trackdrive_finish_laps` 后，固定过线位置在冻结中心线上的投影，以此为弧长零点，停止滚动重切。沿前进方向从 `trackdrive.anchor.brake=0.0 m` 到 `trackdrive.anchor.stop=25.0 m` 线性插值速度平方，保留曲率限速，允许低于巡航 `min_velocity`，末点速度为零。停车点不随车移动。
 
 **参考时效**：只用有效位姿锚定、匹配和更新进度；在线局部路径沿用源戳，拒收异常中心线后不得给旧路径改戳。静态地图、冻结全局线、已确定的固定赛项几何和圈次事件不按连续流超时；生成新控制参考仍需任务、定位和进度有效。保留加速方向拟合 1 s 观测窗。
 
@@ -366,7 +368,8 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | 订阅 | `/localization/pose` | 位姿 |
 | 订阅 | `/chcnav/velocity` | 纵向速度（用于 PID 反馈） |
 | 订阅 | `/planning/final_waypoints` | 航点 |
-| 订阅 | `/system/mission_state` | 赛项参数切换、状态门控 |
+| 订阅 | `/system/mission_state` | 赛项参数切换、状态门控、Trackdrive 完赛圈数门槛 |
+| 订阅 | `/system/lap_count` | 正式圈数，与终端停车路径共同决定是否跟踪停车目标 |
 | 订阅 | 收发 | `/system/emergency`（latched） | 急停；仅上报首次本地故障 |
 | 发布 | `/control/command` | `Command{speed, angle, throttle_brake}` |
 | 发布 | `/system/mission_complete` | `Bool` |
@@ -384,7 +387,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 - `INSPECTION`：不读航点，按 `inspection.throttle / steer_amplitude / steer_period / duration` 自走正弦；
 - 普通驾驶每周期检查状态、定位、速度和最终路径。首次等待必需路径最多 `mpc.reference.path_timeout`（默认 0.5 s），期间禁驱，空路径、无效路径和重放不续期。超时独立上报，不等任务机响应。
 - 收到急停事件、`EMERGENCY` 或本地确认故障时，清 PID/MPC 请求，绕过 PID 直接发**一次**带当前戳的 `speed=angle=throttle_brake=0`，随后所有入口停发。中位不是制动；紧急制动由 VCU 执行，正常 PID 制动、赛项停车和 `FINISH` 完成信号保留。
-- `mission_complete`：非循迹赛项到达终点/完成刹停后置真，由 `mission_manager` 消费（**`TRACKDRIVE` 下被忽略**，以 `lap_count` 为准）。
+- `TRACKDRIVE` 仅在正式圈数达标且收到有效零速末端停车路径后跟踪停车目标，普通局部路径末点不作终点。行驶中允许补油，速度 PID 不变。末点位置容差 1.0 m，停稳速度阈值 0.1 m/s；若在有效停车段内提前停稳，不再起步追末点，连续停稳 0.5 s 也可完成。与其他赛项共用 `/system/mission_complete` 上报。
 
 ***
 
@@ -394,7 +397,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 | 话题 | 频率 / QoS | 作用 |
 | --- | --- | --- |
-| `/system/mission_state` | 10 Hz | 全局状态与模式广播 |
+| `/system/mission_state` | 10 Hz | 全局状态与模式广播；`MissionState` 末尾追加 `uint32 trackdrive_finish_laps`，由任务机统一下发 |
 | `/system/devices_inspection` | 1 Hz | 自检结论（`ok` + 失败项列表） |
 | `/system/emergency` | 事件 + latched | 急停 |
 
@@ -411,7 +414,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | `→INSPECTION` | 模式 = inspection 且收到 GO（IDLE 也放行） |
 | `EXPLORE→MAPPING_DONE` | `cone_map.is_closed == true` 且模式 = TRACKDRIVE |
 | `MAPPING_DONE→RACE` | 地图闭环 + 地图质量 + `global_centerline_ready` + 新鲜定位 ready + `lap_count ≥ 1` + 新鲜 GNSS=4 |
-| `RACE→FINISH` | `lap_count ≥ trackdrive_finish_laps(3)` |
+| `RACE→FINISH` | 收到 `/system/mission_complete=true` 且复核 `lap_count ≥ trackdrive_finish_laps`（默认 3）；停车期间仍为 `RACE`，进入 `FINISH` 后 CAN 置完成位、轨迹记录结束 |
 | `任意→EMERGENCY` | `/system/emergency` 置位，或自检失败 |
 
 <!--editor-kit-table-meta=%7B%22version%22%3A1%2C%22cells%22%3A%5B%7B%22row%22%3A4%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22cone_map.is_closed%20%3D%3D%20true%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E4%B8%94%E6%A8%A1%E5%BC%8F%20%3D%20TRACKDRIVE%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A5%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E5%9C%B0%E5%9B%BE%E9%97%AD%E7%8E%AF%20%2B%20%E5%9C%B0%E5%9B%BE%E8%B4%A8%E9%87%8F%20%2B%20%22%7D%2C%7B%22insert%22%3A%22global_centerline_ready%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%2B%20%E5%AE%9A%E4%BD%8D%E5%9C%A8%E6%97%B6%E9%99%90%E5%86%85%E4%B8%94%E7%BD%AE%E4%BF%A1%E5%BA%A6%20%E2%89%A5%200.45%20%2B%20%22%7D%2C%7B%22insert%22%3A%22lap_count%20%E2%89%A5%201%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%2B%20GNSS%20%E6%AD%A3%E5%B8%B8%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A7%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%2Fsystem%2Femergency%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E7%BD%AE%E4%BD%8D%EF%BC%8C%E6%88%96%E8%87%AA%E6%A3%80%E5%A4%B1%E8%B4%A5%5Cn%22%7D%5D%7D%5D%7D-->
@@ -503,7 +506,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | `/system/localization_confidence` | `Float32` | localization_manager | path_generator、mission_manager | 50 Hz | 默认 |
 | `/control/command` | `Command` | controller | can_interface、path_generator(记录) | **50 Hz** | 默认 |
 | `/system/mission_state` | `MissionState` | mission_manager | **所有节点** | **10 Hz** | 默认 |
-| `/system/lap_count` | `UInt32` | localization_manager | mission_manager、地图源、path_generator | 事件 | **latched** |
+| `/system/lap_count` | `UInt32` | localization_manager | mission_manager、地图源、path_generator、controller | 事件 | **latched** |
 | `/system/devices_inspection` | `DevicesInspection` | mission_manager | can_interface | 1 Hz，失败一次 | 默认 |
 | `/system/emergency` | `Bool` | mission_manager、can_interface、controller | controller、mission_manager、can_interface | 首次本地故障 | reliable、transient_local、深度 1 |
 | `/system/mission_mode_cmd` | `String` | can_interface | mission_manager | 1 Hz 保活 | 默认 |
@@ -652,7 +655,7 @@ can_interface ──/system/start_command──► mission_manager
 这套系统的通信骨架是"**一条主干 + 一条广播 + 一条 CAN 回路**"：
 
 - 主干是感知→建图→规划→控制的**单向串联**，每级只依赖上一级的产物，接口就是 4 个消息类型（`ConeArray`、`ConeMap`、`Lane`、`Command`）；
-- 广播是 `mission_state`，它把"流程、赛项、定位源"三件事压在一个 10 Hz 消息里，所有节点靠它对齐；
+- 广播是 `mission_state`，它在一个 10 Hz 消息里传递流程、赛项、定位源兼容字段和 Trackdrive 完赛圈数门槛，所有节点靠它对齐；
 - 回路是 CAN：模式与发车从 VCU/RES 进来，控制帧出去，中间被 `go_gate`、心跳、模式保活三层保护。
 
 真正需要小心的地方不在算法，而在三处**隐式约定**：`map ≡ odom`（顶层仿真发布静态 `map→odom`）、`mission_mode` 即参数集（枚举一改全仓库联动）、latched 话题的"状态 vs 事件"区分（急停要锁存、GO 绝不能锁存）。

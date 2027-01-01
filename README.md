@@ -42,6 +42,8 @@
   mission_manager：唯一状态机发布者，IDLE→READY→EXPLORE→…→FINISH
 ```
 
+Trackdrive 完赛圈数只在 `mission_manager.yaml` 配置，由 `MissionState.trackdrive_finish_laps` 下发。正式圈数达标后，`path_generator` 固定过线投影，沿中心线生成 25 m 零速末端停车路径。控制器停稳后复用 `/system/mission_complete` 上报，任务机复核圈数后才从 `RACE` 转到 `FINISH`。
+
 ---
 
 ## 目录结构

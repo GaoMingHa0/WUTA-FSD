@@ -151,7 +151,7 @@ controller_node:
       brake:
         max_opening: 1.0                   # 最大制动开度，范围0～1
       finish:
-        position_tolerance: 1.0            # m，距终点位置容差（SIM 制动过冲约 0.78 m）
+        position_tolerance: 1.0            # m，距终点位置容差
         speed_threshold: 0.1               # m/s，判定停稳的车速阈值
 
     # ==================== TRACKDRIVE 高速循迹 ====================
@@ -176,3 +176,6 @@ controller_node:
         max_opening: 1.0                   # 最大驱动开度，范围0～1
       brake:
         max_opening: 1.0                   # 最大制动开度，范围0～1
+      finish:
+        position_tolerance: 1.0            # m，距终点位置容差
+        speed_threshold: 0.1               # m/s，判定停稳的车速阈值

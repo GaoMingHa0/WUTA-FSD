@@ -106,6 +106,12 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
   mission_sub_ = create_subscription<MissionState>(
     "/system/mission_state", 10,
     std::bind(&ControllerNode::onMissionState, this, std::placeholders::_1));
+  lap_count_sub_ = create_subscription<std_msgs::msg::UInt32>(
+    "/system/lap_count", rclcpp::QoS(1).transient_local().reliable(),
+    [this](const std_msgs::msg::UInt32::SharedPtr msg) {
+      lap_count_ = msg->data;
+      if (lap_count_ < trackdrive_finish_laps_) stopped_since_ns_ = 0;
+    });
   emergency_pub_ = create_publisher<std_msgs::msg::Bool>(
     "/system/emergency", rclcpp::QoS(1).reliable().transient_local());
   emergency_sub_ = create_subscription<std_msgs::msg::Bool>(
@@ -269,7 +275,7 @@ void ControllerNode::loadMissionConfig(
     }
   };
   auto load_finish = [this](const std::string & ns, MissionConfig & m) {
-    m.has_finish = true;
+    m.has_finish = ns != "trackdrive";
     m.finish_position_tolerance = declare_parameter(
       ns + ".finish.position_tolerance", m.finish_position_tolerance);
     m.finish_speed_threshold = declare_parameter(
@@ -294,6 +300,9 @@ void ControllerNode::loadMissionConfig(
   trackdrive_cfg_.mpc = loadMpcConfig(
     "trackdrive.mpc", base, wheel_base, max_steer_angle_rad, max_steer_rate_rad_s, mpc_keys);
   load_pid("trackdrive", trackdrive_cfg_);
+  trackdrive_cfg_.finish_position_tolerance = 1.0;
+  trackdrive_cfg_.finish_speed_threshold = 0.1;
+  load_finish("trackdrive", trackdrive_cfg_);
 
   const auto & overrides = get_node_parameters_interface()->get_parameter_overrides();
   for (const auto & entry : overrides) {
@@ -393,8 +402,11 @@ void ControllerNode::onVelocity(const geometry_msgs::msg::TwistStamped::SharedPt
   if (!std::isfinite(speed) || (mpc_velocity_in_map_ && (!pose_ready_ || !pose_time_.fresh(t))) ||
     !validStamp(msg->header) || !velocity_time_.accept(msg->header.stamp, t)) {
     speed_feedback_available_ = false;
+    stopped_since_ns_ = 0;
     return;
   }
+  velocity_stamp_ns_ = rclcpp::Time(msg->header.stamp).nanoseconds();
+  if (speed > trackdrive_cfg_.finish_speed_threshold) stopped_since_ns_ = 0;
   vehicle_state_.vx = mpc_velocity_in_map_
     ? std::cos(vehicle_state_.yaw)*vx + std::sin(vehicle_state_.yaw)*vy : vx;
   vehicle_state_.vy = mpc_velocity_in_map_
@@ -448,6 +460,11 @@ void ControllerNode::onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg)
 {
   const auto t = now();
   if (!checkDeadlines(t)) return;
+  // 终点路径可能先于圈数到达，迟到的滚动路径不能覆盖或续期。
+  if (mission_mode_ == MissionState::MISSION_TRACKDRIVE && trackdrive_finish_laps_ != 0 &&
+      !waypoints_.empty() && waypoints_.back().twist.twist.linear.x == 0.0 &&
+      path_time_.fresh(t, mpc_path_timeout_) && msg->waypoints.size() >= 2 &&
+      msg->waypoints.back().twist.twist.linear.x > 0.0) return;
   waypoints_ready_ = false;
   if (msg->header.frame_id != "map" || !validStamp(msg->header) || msg->waypoints.size() < 2) return;
   const auto & first = msg->waypoints.front().pose.pose.position;
@@ -464,7 +481,8 @@ void ControllerNode::onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg)
   waypoints_ = msg->waypoints;
   waypoints_ready_ = true;
   if (changed) {
-    mission_complete_ = false;
+    stopped_since_ns_ = 0;
+    if (mission_mode_ != MissionState::MISSION_TRACKDRIVE) mission_complete_ = false;
   }
 }
 
@@ -520,6 +538,16 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
   }
   const bool driving = state_ == MissionState::EXPLORE ||
     state_ == MissionState::MAPPING_DONE || state_ == MissionState::RACE;
+  if (!driving || mission_mode_ != prev_mission ||
+      trackdrive_finish_laps_ != msg->trackdrive_finish_laps) {
+    stopped_since_ns_ = 0;
+  }
+  trackdrive_finish_laps_ = msg->trackdrive_finish_laps;
+  if ((prev_mission == MissionState::MISSION_TRACKDRIVE ||
+       mission_mode_ == MissionState::MISSION_TRACKDRIVE) &&
+      (mission_mode_ != prev_mission || state_ == MissionState::IDLE || state_ == MissionState::READY)) {
+    mission_complete_ = false;
+  }
   if (driving && !enabled_) {
     driving_started_.touch();
     if (!pose_time_.fresh(t)) {pose_time_.reset(); pose_ready_ = false;}
@@ -529,6 +557,12 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
     solve_failure_.reset();
   }
   enabled_ = driving;
+  if (driving && mission_mode_ == MissionState::MISSION_TRACKDRIVE && mission_complete_) {
+    // 任务机可能先收到完成反馈、后收到正式圈数。
+    std_msgs::msg::Bool complete;
+    complete.data = true;
+    mission_complete_pub_->publish(complete);
+  }
 
   if (mission_mode_ != prev_mission) {
     resetControlPipeline();
@@ -598,6 +632,7 @@ bool ControllerNode::checkDeadlines(const rclcpp::Time & t)
     resetControlPipeline();
     resetSpeedPid();
     pose_ready_ = speed_feedback_available_ = waypoints_ready_ = mission_valid_ = false;
+    stopped_since_ns_ = 0;
     pose_time_.reset();
     velocity_time_.reset();
     path_time_.reset();
@@ -632,10 +667,57 @@ void ControllerNode::controlLoop()
   if (!enabled_ || mission_complete_ || !mission_valid_ || !pose_ready_ ||
     !speed_feedback_available_ || !waypoints_ready_) {
     resetControlPipeline();
+    stopped_since_ns_ = 0;
     publishZeroCommand(" [inactive/missing/stale input]");
     return;
   }
   runMpc(t);
+}
+
+bool ControllerNode::handleTrackdriveStop(const std::vector<MpcPathPoint> & path)
+{
+  const double tolerance = trackdrive_cfg_.finish_position_tolerance;
+  const double x = vehicle_state_.x, y = vehicle_state_.y;
+  // 弯道按最近线段判断停车区，不能只看终点切线。
+  double distance = std::hypot(x - path.front().x, y - path.front().y);
+  bool inside = false;
+  double overshoot = 0.0;
+  for (size_t i = 1; i < path.size(); ++i) {
+    const auto & a = path[i - 1];
+    const auto & b = path[i];
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    const double length = std::hypot(dx, dy);
+    if (length < 1e-5) continue;
+    const double s = ((x - a.x) * dx + (y - a.y) * dy) / length;
+    const double u = std::clamp(s / length, 0.0, 1.0);
+    const double d = std::hypot(x - a.x - u * dx, y - a.y - u * dy);
+    if (d > distance) continue;
+    distance = d;
+    const bool first = std::hypot(a.x - path.front().x, a.y - path.front().y) < 1e-5;
+    const bool last = std::hypot(b.x - path.back().x, b.y - path.back().y) < 1e-5;
+    inside = (!first || s >= 0.0) && (!last || s <= length);
+    overshoot = last ? s - length : 0.0;
+  }
+  if (overshoot > tolerance) {
+    latchEmergency("Trackdrive stop point overrun");
+    return true;
+  }
+  const bool at_stop = std::hypot(x - path.back().x, y - path.back().y) <= tolerance;
+  if (vehicle_state_.velocity > trackdrive_cfg_.finish_speed_threshold ||
+      (!at_stop && (!inside || distance > tolerance))) {
+    stopped_since_ns_ = 0;
+    return false;
+  }
+  // 提前停稳须由连续速度样本确认，等待期间不再给油。
+  if (!stopped_since_ns_) stopped_since_ns_ = std::max(velocity_stamp_ns_, now().nanoseconds());
+  solve_failure_.reset();
+  if (at_stop || velocity_stamp_ns_ - stopped_since_ns_ >= 500000000LL) {
+    publishMissionComplete();
+  } else {
+    resetControlPipeline();
+    publishZeroCommand(" [confirming Trackdrive stop]");
+  }
+  return true;
 }
 
 void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
@@ -646,14 +728,18 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
     path.push_back({wp.pose.pose.position.x, wp.pose.pose.position.y,
                     wp.twist.twist.linear.x, wp.twist.twist.angular.z});
   }
-  // Trackdrive endpoints are the end of local visibility, not a planned stop.
-  mpc_reference_->setPath(path, mission.has_finish);
+  const bool trackdrive = mission_mode_ == MissionState::MISSION_TRACKDRIVE;
+  const bool terminal = mission.has_finish || (trackdrive && trackdrive_finish_laps_ != 0 &&
+    lap_count_ >= trackdrive_finish_laps_ && path.back().speed == 0.0 &&
+    path_time_.fresh(loop_time, mpc_path_timeout_));
+  mpc_reference_->setPath(path, terminal);
   MpcState measured;
   measured << vehicle_state_.x, vehicle_state_.y, vehicle_state_.yaw, vehicle_state_.vy,
       vehicle_state_.vx;
   auto reference = mpc_reference_->build(measured);
   mpc_progress_ = reference.progress;
-  if (mission.has_finish && reference.terminal &&
+  if (trackdrive && terminal && handleTrackdriveStop(path)) return;
+  if (!trackdrive && terminal && reference.terminal &&
       std::hypot(path.back().x - measured[0], path.back().y - measured[1]) <=
           mission.finish_position_tolerance &&
       vehicle_state_.velocity <= mission.finish_speed_threshold) {
