@@ -9,6 +9,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(wuta_msgs REQUIRED)
+find_package(wuta_tools REQUIRED)
 find_package(autoware_msgs REQUIRED)
 
 add_executable(path_generator_node src/path_generator_node.cpp)
@@ -23,6 +24,7 @@ ament_target_dependencies(path_generator_node
   std_msgs
   visualization_msgs
   wuta_msgs
+  wuta_tools
   autoware_msgs
 )
 

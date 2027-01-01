@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
+#include <wuta_tools/freshness.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <autoware_msgs/msg/lane.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -85,12 +86,11 @@ private:
   bool acceleration_path_ready_{false};
   bool acceleration_use_cone_direction_{true};
   autoware_msgs::msg::Lane acceleration_direction_;
-  rclcpp::Time acceleration_direction_received_at_;
+  wuta_tools::Freshness direction_time_;
 
   autoware_msgs::msg::Lane ebs_path_;
   bool ebs_path_ready_{false};
-  autoware_msgs::msg::Lane last_trackdrive_lane_;
-  bool last_trackdrive_lane_ready_{false};
+  wuta_tools::Freshness local_line_time_;
   autoware_msgs::msg::Lane global_trackdrive_lane_;
   bool global_centerline_ready_{false};
   bool global_trackdrive_lane_ready_{false};
@@ -103,8 +103,9 @@ private:
   double path_confidence_{0.0};
   bool localization_ready_{false};
   double localization_confidence_{0.0};
-  rclcpp::Time last_pose_received_at_;
-  rclcpp::Time last_global_publish_at_;
+  bool referenceReady() const;
+  bool mission_valid_{false};
+  wuta_tools::Freshness mission_time_, pose_time_, ready_time_, global_publish_time_;
 
   std::vector<geometry_msgs::msg::Point> trajectory_;
   geometry_msgs::msg::Point last_trajectory_point_;

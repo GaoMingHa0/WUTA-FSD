@@ -14,13 +14,30 @@ namespace
 
 bool poseIsFinite(const geometry_msgs::msg::Pose & pose)
 {
-  return std::isfinite(pose.position.x) &&
-         std::isfinite(pose.position.y) &&
+  const auto & q = pose.orientation;
+  return std::isfinite(pose.position.x) && std::isfinite(pose.position.y) &&
          std::isfinite(pose.position.z) &&
-         std::isfinite(pose.orientation.x) &&
-         std::isfinite(pose.orientation.y) &&
-         std::isfinite(pose.orientation.z) &&
-         std::isfinite(pose.orientation.w);
+         std::abs(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w - 1.0) < 0.01;
+}
+
+bool validOdom(const nav_msgs::msg::Odometry & msg, bool allow_map)
+{
+  const auto & v = msg.twist.twist;
+  const auto finite = [](double x) {return std::isfinite(x);};
+  return (msg.header.frame_id == "odom" || (allow_map && msg.header.frame_id == "map")) &&
+         (msg.child_frame_id.empty() || msg.child_frame_id == "base_link") &&
+         poseIsFinite(msg.pose.pose) &&
+         finite(v.linear.x) && finite(v.linear.y) && finite(v.linear.z) &&
+         finite(v.angular.x) && finite(v.angular.y) && finite(v.angular.z) &&
+         std::all_of(msg.pose.covariance.begin(), msg.pose.covariance.end(), finite) &&
+         std::all_of(msg.twist.covariance.begin(), msg.twist.covariance.end(), finite);
+}
+
+bool acceptStamp(wuta_tools::Freshness & source, const builtin_interfaces::msg::Time & stamp,
+                 const rclcpp::Time & now, double timeout = 0.5)
+{
+  return stamp.sec >= 0 && stamp.nanosec < 1000000000u &&
+         source.accept(rclcpp::Time(stamp), now, timeout);
 }
 
 }  // namespace
@@ -46,6 +63,23 @@ LocalizationManager::LocalizationManager(const rclcpp::NodeOptions & options)
   mission_sub_ = create_subscription<MissionState>(
     "/system/mission_state", 10,
     std::bind(&LocalizationManager::onMissionState, this, std::placeholders::_1));
+
+  ins_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+    "/chcnav/odometry", rclcpp::SensorDataQoS(),
+    [this](nav_msgs::msg::Odometry::SharedPtr msg) {
+      const auto t = now();
+      if (active_mode_ == MissionState::LOC_KISS_ICP &&
+          !ins_time_.fresh(t, localization_timeout_sec_)) {
+        pose_valid_ = false;
+        previous_lap_pose_ready_ = false;
+      }
+      ins_valid_ = validOdom(*msg, false) &&
+        acceptStamp(ins_time_, msg->header.stamp, t, localization_timeout_sec_);
+      if (!ins_valid_ && active_mode_ == MissionState::LOC_KISS_ICP) {
+        pose_valid_ = false;
+        updateLocalizationStatus();
+      }
+    });
 
   ekf_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     "/odometry/filtered", 10,
@@ -83,6 +117,13 @@ LocalizationManager::LocalizationManager(const rclcpp::NodeOptions & options)
 
 void LocalizationManager::onMissionState(const MissionState::SharedPtr msg)
 {
+  const auto t = now();
+  if (!mission_time_.fresh(t)) previous_lap_pose_ready_ = false;
+  mission_valid_ = acceptStamp(mission_time_, msg->header.stamp, t);
+  if (!mission_valid_) {
+    previous_lap_pose_ready_ = false;
+    if (msg->state != MissionState::EMERGENCY && msg->state != MissionState::FINISH) return;
+  }
   const uint8_t previous_state = system_state_;
   mission_mode_ = msg->mission_mode;
   system_state_ = msg->state;
@@ -115,6 +156,8 @@ void LocalizationManager::updateLocalizationMode()
   if (desired_mode == active_mode_) return;
 
   active_mode_ = desired_mode;
+  pose_valid_ = false;
+  updateLocalizationStatus();
   std_msgs::msg::UInt8 mode_msg;
   mode_msg.data = active_mode_;
   mode_pub_->publish(mode_msg);
@@ -130,17 +173,13 @@ void LocalizationManager::onEkfOdom(const nav_msgs::msg::Odometry::SharedPtr msg
 {
   if (active_mode_ != MissionState::LOC_KISS_ICP) return;
   if (system_state_ == MissionState::FINISH) return;
-  const bool emergency = system_state_ == MissionState::EMERGENCY;
-
-  const bool covariance_is_finite =
-    std::isfinite(msg->pose.covariance[0]) &&
-    std::isfinite(msg->pose.covariance[7]) &&
-    std::isfinite(msg->pose.covariance[35]);
-  if (!poseIsFinite(msg->pose.pose) || !covariance_is_finite) {
-    RCLCPP_ERROR_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "Rejecting non-finite EKF output; localization marked unavailable.");
-    publishLocalizationStatus(false, 0.0);
+  const auto t = now();
+  if (!ekf_time_.fresh(t, localization_timeout_sec_)) previous_lap_pose_ready_ = false;
+  pose_valid_ = validOdom(*msg, true) &&
+    acceptStamp(ekf_time_, msg->header.stamp, t, localization_timeout_sec_) &&
+    ins_valid_ && ins_time_.fresh(t, localization_timeout_sec_);
+  if (!pose_valid_) {
+    updateLocalizationStatus();
     return;
   }
 
@@ -155,43 +194,28 @@ void LocalizationManager::onEkfOdom(const nav_msgs::msg::Odometry::SharedPtr msg
   const double confidence = std::clamp(
     std::exp(-0.5 * position_variance - 2.0 * yaw_variance), 0.0, 1.0);
 
-  pose_seen_ = true;
-  last_pose_received_at_ = now();
   localization_confidence_ = confidence;
-  updateLapCounter(pose);
-  pose_pub_->publish(pose);
-
-  if (emergency) {
-    updateLocalizationStatus();
-    return;
+  updateLocalizationStatus();
+  if (published_ready_) {
+    updateLapCounter(pose);
+    pose_pub_->publish(pose);
   }
-  updateLocalizationStatus(true);
 }
 
 void LocalizationManager::onNdtPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
   if (active_mode_ != MissionState::LOC_NDT) return;
   if (system_state_ == MissionState::FINISH) return;
-  const bool emergency = system_state_ == MissionState::EMERGENCY;
-  if (!poseIsFinite(msg->pose)) {
-    RCLCPP_ERROR_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "Rejecting non-finite NDT pose; localization marked unavailable.");
-    publishLocalizationStatus(false, 0.0);
-    return;
-  }
-
-  pose_seen_ = true;
-  last_pose_received_at_ = now();
+  const auto t = now();
+  if (!ndt_time_.fresh(t, localization_timeout_sec_)) previous_lap_pose_ready_ = false;
+  pose_valid_ = msg->header.frame_id == "map" && poseIsFinite(msg->pose) &&
+    acceptStamp(ndt_time_, msg->header.stamp, t, localization_timeout_sec_);
   localization_confidence_ = 1.0;
-  updateLapCounter(*msg);
-  pose_pub_->publish(*msg);
-
-  if (emergency) {
-    updateLocalizationStatus();
-    return;
+  updateLocalizationStatus();
+  if (published_ready_) {
+    updateLapCounter(*msg);
+    pose_pub_->publish(*msg);
   }
-  updateLocalizationStatus(true);
 }
 
 void LocalizationManager::onNdtMapReady(const std_msgs::msg::Bool::SharedPtr msg)
@@ -203,16 +227,17 @@ void LocalizationManager::onNdtMapReady(const std_msgs::msg::Bool::SharedPtr msg
 
 void LocalizationManager::onReadyTimer()
 {
-  updateLocalizationStatus();
+  updateLocalizationStatus(true);
 }
 
 void LocalizationManager::updateLocalizationStatus(bool force)
 {
-  const double age = pose_seen_
-    ? (now() - last_pose_received_at_).seconds()
-    : -1.0;
-  const bool fresh = age >= 0.0 &&
-    age <= std::max(0.05, localization_timeout_sec_);
+  const auto t = now();
+  const bool fresh = active_mode_ == MissionState::LOC_NDT
+    ? ndt_time_.fresh(t, localization_timeout_sec_)
+    : ekf_time_.fresh(t, localization_timeout_sec_) && ins_valid_ &&
+      ins_time_.fresh(t, localization_timeout_sec_);
+  if (!fresh) pose_valid_ = false;
   const bool confidence_ok = localization_confidence_ >=
     std::clamp(min_localization_confidence_, 0.0, 1.0);
   const bool ndt_required = prefer_ndt_in_race_ &&
@@ -220,10 +245,11 @@ void LocalizationManager::updateLocalizationStatus(bool force)
      system_state_ == MissionState::RACE);
   const bool ndt_ok = !ndt_required || ndt_map_ready_;
 
-  const bool active = pose_seen_ &&
+  const bool active = pose_valid_ &&
     system_state_ != MissionState::FINISH &&
     system_state_ != MissionState::EMERGENCY;
-  const bool ready = active && fresh && confidence_ok && ndt_ok;
+  const bool ready = active && confidence_ok && ndt_ok;
+  if (!ready) previous_lap_pose_ready_ = false;
   const double confidence = ready
     ? std::clamp(localization_confidence_, 0.0, 1.0)
     : 0.0;
@@ -264,7 +290,8 @@ void LocalizationManager::resetLapCounter()
 void LocalizationManager::updateLapCounter(
   const geometry_msgs::msg::PoseStamped & pose)
 {
-  const bool active_trackdrive =
+  const rclcpp::Time stamp(pose.header.stamp);
+  const bool active_trackdrive = mission_valid_ && mission_time_.fresh(now()) &&
     mission_mode_ == MissionState::MISSION_TRACKDRIVE &&
     (system_state_ == MissionState::EXPLORE ||
      system_state_ == MissionState::MAPPING_DONE ||
@@ -281,7 +308,7 @@ void LocalizationManager::updateLapCounter(
     previous_lap_pose_ready_ = true;
     lap_line_armed_ = false;
     lap_traveled_distance_ = 0.0;
-    lap_started_at_ = now();
+    lap_started_at_ = stamp;
     RCLCPP_INFO(
       get_logger(), "Trackdrive lap line initialized at (%.3f, %.3f).",
       pose.pose.position.x, pose.pose.position.y);
@@ -340,7 +367,7 @@ void LocalizationManager::updateLapCounter(
         : -previous_offsets.first / denominator;
       const double crossing_lateral = previous_offsets.second + ratio *
         (current_offsets.second - previous_offsets.second);
-      const double elapsed = (now() - lap_started_at_).seconds();
+      const double elapsed = (stamp - lap_started_at_).seconds();
       const auto & current_q = pose.pose.orientation;
       const double current_yaw = std::atan2(
         2.0 * (current_q.w * current_q.z + current_q.x * current_q.y),
@@ -364,7 +391,7 @@ void LocalizationManager::updateLapCounter(
 
         lap_line_armed_ = false;
         lap_traveled_distance_ = 0.0;
-        lap_started_at_ = now();
+        lap_started_at_ = stamp;
       }
     }
   }

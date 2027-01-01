@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
+#include <wuta_tools/freshness.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/image.hpp>
@@ -79,12 +80,15 @@ private:
   double sensor_timeout_sec_{2.0};
   double selfcheck_interval_sec_{1.0};
   double selfcheck_grace_sec_{4.0};   // 开机上线宽限期
-  rclcpp::Time lidar_last_seen_;
-  rclcpp::Time imu_last_seen_;
+  wuta_tools::Freshness lidar_, camera_, gnss_, localization_, startup_;
+  wuta_tools::Freshness gnss_bad_since_, localization_bad_since_;
   int gnss_status_{-1};
-  rclcpp::Time camera_last_seen_;
-  bool sensor_fault_{false};          // 故障锁，置位后保持 EMERGENCY
-  rclcpp::Time startup_time_;
+  bool lidar_valid_{false}, camera_valid_{false};
+  bool sensor_fault_{false};
+  bool driving() const;
+  bool localizationReady() const;
+  void checkRuntime();
+  void latchEmergency(const std::vector<std::string> & failures, bool report);
 
   rclcpp::Publisher<wuta_msgs::msg::MissionState>::SharedPtr state_pub_;
   rclcpp::Publisher<wuta_msgs::msg::DevicesInspection>::SharedPtr devices_inspection_pub_;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
+#include <wuta_tools/freshness.hpp>
 #include "boundary_detector/acceleration_lines.hpp"
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -48,8 +49,8 @@ private:
   bool acceleration_frozen_{false};
   int acceleration_streak_{0};
   int acceleration_stable_frames_{3};
-  int64_t acceleration_last_stamp_{0};
-  rclcpp::Time last_pose_received_at_;
+  bool mission_valid_{false};
+  wuta_tools::Freshness pose_time_, mission_time_, local_map_time_, acceleration_time_;
 
 
   void publishVisualization(const autoware_msgs::msg::Lane & lane);

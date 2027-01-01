@@ -11,12 +11,17 @@ import rclpy
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from autoware_msgs.msg import Lane, Waypoint, Command
 from wuta_msgs.msg import MissionState
+from std_msgs.msg import Bool
+from rclpy.qos import QoSProfile, DurabilityPolicy
 rclpy.init()
 n=rclpy.create_node('mpc_smoke')
 pose=n.create_publisher(PoseStamped,'/localization/pose',10)
 velocity=n.create_publisher(TwistStamped,'/chcnav/velocity',10)
 path=n.create_publisher(Lane,'/planning/final_waypoints',10)
 mission=n.create_publisher(MissionState,'/system/mission_state',10)
+emergencies=[]
+n.create_subscription(Bool,'/system/emergency',lambda m: emergencies.append(time.monotonic()) if m.data else None,
+                      QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
 commands=[]
 n.create_subscription(Command,'/control/command',lambda m: commands.append(m),20)
 log=tempfile.TemporaryFile(mode='w+')
@@ -36,7 +41,7 @@ try:
         for i in range(101):
             wp=Waypoint();wp.pose.pose.position.x=i*.5;wp.pose.pose.orientation.w=1.;wp.twist.twist.linear.x=2.;lane.waypoints.append(wp)
         path.publish(lane)
-        mode=MissionState();mode.state=MissionState.EXPLORE;mode.mission_mode=MissionState.MISSION_TRACKDRIVE;mission.publish(mode)
+        mode=MissionState();mode.header.stamp=stamp;mode.state=MissionState.EXPLORE;mode.mission_mode=MissionState.MISSION_TRACKDRIVE;mission.publish(mode)
         rclpy.spin_once(n,timeout_sec=.005)
         if commands:
             c=commands[-1];left.append(c.angle)
@@ -48,13 +53,36 @@ try:
     assert abs(y)<.4, f'no lateral convergence y={y}'
     assert all(math.isfinite(c.angle+c.speed+c.throttle_brake) for c in commands)
     print(f'ROS closed-loop: {len(commands)} commands, lateral error 0.400 -> {y:.3f}, speed={v:.3f}')
-    # Continue fresh state but stop publishing the path: timeout must brake.
-    commands.clear();start=time.monotonic()
-    while time.monotonic()-start<.9:
-        stamp=n.get_clock().now().to_msg();msg.header.stamp=stamp;vel.header.stamp=stamp;pose.publish(msg);velocity.publish(vel)
-        rclpy.spin_once(n,timeout_sec=.02)
-    assert commands and commands[-1].speed==0 and commands[-1].throttle_brake<=0, 'path timeout drive'
-    print('ROS stale-path check passed')
+    def stream(duration, send_path):
+        commands.clear()
+        started=time.monotonic()
+        while time.monotonic()-started<duration:
+            stamp=n.get_clock().now().to_msg()
+            msg.header.stamp=vel.header.stamp=mode.header.stamp=stamp
+            pose.publish(msg);velocity.publish(vel);mission.publish(mode)
+            if send_path:
+                lane.header.stamp=stamp
+                path.publish(lane)
+            until=time.monotonic()+.02
+            while time.monotonic()<until:
+                rclpy.spin_once(n,timeout_sec=.005)
+        return started
+
+    # Continuous false authorization is not a stream timeout.
+    vel.twist.linear.x=1.0
+    vel.twist.linear.y=0.0
+    stream(.8,True)
+    assert len(commands)>20 and any(c.throttle_brake>0 for c in commands[-15:])
+    assert not emergencies
+    stream(.3,True)
+    assert any(c.throttle_brake>0 for c in commands), 'no ongoing control output'
+    # Stop only the path, then restore it after the emergency latch.
+    start=stream(.85,False)
+    assert len(emergencies)==1 and .42<emergencies[0]-start<.6, emergencies
+    assert commands and commands[-1].speed==commands[-1].angle==commands[-1].throttle_brake==0
+    stream(.2,True)
+    assert not commands and len(emergencies)==1, 'latched controller resumed publication'
+    print('ROS authorization and stale-path checks passed')
 finally:
     p.terminate();p.wait(timeout=5)
     if sys.exc_info()[0] is not None:

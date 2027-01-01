@@ -28,7 +28,7 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
     "selfcheck_interval_sec", selfcheck_interval_sec_);
   selfcheck_grace_sec_ = declare_parameter(
     "selfcheck_grace_sec", selfcheck_grace_sec_);
-  startup_time_ = now();
+  startup_.touch();
 
   state_pub_ = create_publisher<State>("/system/mission_state", 10);
   const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
@@ -69,7 +69,11 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
   localization_status_sub_ = create_subscription<std_msgs::msg::Bool>(
     "/system/localization_ready", 10,
     [this](const std_msgs::msg::Bool::SharedPtr msg) {
+      checkRuntime();
+      localization_.touch();
       localization_ready_ = msg->data;
+      if (msg->data) localization_bad_since_.reset();
+      else if (!localization_bad_since_.seen()) localization_bad_since_.touch();
       advanceWhenReady();
       advanceRaceWhenReady();
     });
@@ -78,16 +82,21 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
     declare_parameter("lidar_topic", "/rslidar_points"),
     rclcpp::QoS(rclcpp::KeepLast(5)).reliable().durability_volatile(),
     [this](const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
-      (void)msg;
-      lidar_last_seen_ = now();
+      checkRuntime();
+      const auto & stamp = msg->header.stamp;
+      lidar_valid_ = stamp.sec >= 0 && stamp.nanosec < 1000000000u &&
+        lidar_.accept(rclcpp::Time(stamp), now(), sensor_timeout_sec_);
       advanceWhenReady();
     });
   declare_parameter("imu_topic", "/chcnav/odometry");  // 保留部署输出配置
   imu_data_sub_ = create_subscription<std_msgs::msg::UInt8>(
     declare_parameter("ins_heartbeat_topic", "/chcnav/gnss_status"), rclcpp::SensorDataQoS(),
     [this](const std_msgs::msg::UInt8::SharedPtr msg) {
-      imu_last_seen_ = now();
+      checkRuntime();
+      gnss_.touch();
       gnss_status_ = static_cast<int>(msg->data);
+      if (gnss_status_ == 4) gnss_bad_since_.reset();
+      else if (!gnss_bad_since_.seen()) gnss_bad_since_.touch();
       advanceWhenReady();
       advanceRaceWhenReady();
     });
@@ -95,13 +104,15 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
     declare_parameter("camera_topic", "/zed/zed_node/rgb/image_rect_color"),
     rclcpp::QoS(rclcpp::KeepLast(5)).reliable().durability_volatile(),
     [this](const sensor_msgs::msg::Image::SharedPtr msg) {
-      (void)msg;
-      camera_last_seen_ = now();
+      checkRuntime();
+      const auto & stamp = msg->header.stamp;
+      camera_valid_ = stamp.sec >= 0 && stamp.nanosec < 1000000000u &&
+        camera_.accept(rclcpp::Time(stamp), now(), sensor_timeout_sec_);
     });
 
   state_timer_ = create_wall_timer(
     std::chrono::milliseconds(100),
-    std::bind(&MissionManager::publishState, this));
+    [this]() {checkRuntime(); publishState();});
 
   selfcheck_timer_ = create_wall_timer(
     std::chrono::milliseconds(
@@ -114,16 +125,40 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
 
 bool MissionManager::lidarReady() const
 {
-  const double age = lidar_last_seen_.nanoseconds() == 0
-    ? -1.0 : (now() - lidar_last_seen_).seconds();
-  return !sensor_fault_ && age >= 0.0 && age <= sensor_timeout_sec_;
+  return !sensor_fault_ && lidar_valid_ && lidar_.fresh(now(), sensor_timeout_sec_);
 }
 
 bool MissionManager::gnssReady() const
 {
-  return gnss_status_ == 4 && imu_last_seen_.nanoseconds() != 0 &&
-    (now() - imu_last_seen_).seconds() >= 0.0 &&
-    (now() - imu_last_seen_).seconds() <= sensor_timeout_sec_;
+  return gnss_status_ == 4 && gnss_.alive(sensor_timeout_sec_);
+}
+
+bool MissionManager::localizationReady() const
+{
+  return localization_ready_ && localization_.alive();
+}
+
+void MissionManager::checkRuntime()
+{
+  if (!driving()) return;
+  if (!localization_.alive() || (localization_bad_since_.seen() && !localization_bad_since_.alive())) {
+    latchEmergency({"localization"}, true);
+  } else if (!gnss_.alive(sensor_timeout_sec_) ||
+    (gnss_bad_since_.seen() && !gnss_bad_since_.alive(sensor_timeout_sec_))) {
+    latchEmergency({"gnss"}, true);
+  } else if (check_lidar_ && !lidar_.fresh(now(), sensor_timeout_sec_)) {
+    latchEmergency({"lidar"}, true);
+  } else if (check_camera_ && !camera_.fresh(now(), sensor_timeout_sec_) &&
+    (camera_.seen() || !startup_.alive(selfcheck_grace_sec_))) {
+    latchEmergency({"camera"}, true);
+  }
+}
+
+bool MissionManager::driving() const
+{
+  return !brake_bench_mode_ && !manual_record_mode_ &&
+    (current_state_ == State::EXPLORE || current_state_ == State::MAPPING_DONE ||
+    current_state_ == State::RACE);
 }
 
 bool MissionManager::startupGnssReady() const
@@ -141,7 +176,7 @@ MissionManager::RaceGates MissionManager::raceGates() const
   RaceGates gates{};
   gates.first_lap_complete = lap_count_ >= 1;
   gates.passed = map_closed_ && map_quality_ok_ && global_centerline_ready_ &&
-    localization_ready_ && gates.first_lap_complete && gnssReady();
+    localizationReady() && gates.first_lap_complete && gnssReady();
   return gates;
 }
 
@@ -160,7 +195,7 @@ std::string MissionManager::waitingReasons() const
       require(startupGnssReady(), "gnss");
       if (mission_mode_ != State::MISSION_INSPECTION) {
         require(lidarReady(), "lidar");
-        require(localization_ready_, "localization");
+        require(localizationReady(), "localization");
       }
       require(mode_selected_, "mode");
       require(start_requested_, "go");
@@ -171,7 +206,7 @@ std::string MissionManager::waitingReasons() const
     require(map_closed_, "map_closed");
     require(map_quality_ok_, "map_quality");
     require(global_centerline_ready_, "centerline");
-    require(localization_ready_, "localization");
+    require(localizationReady(), "localization");
     require(gates.first_lap_complete, "lap");
   } else if (current_state_ == State::EMERGENCY) {
     reasons.emplace_back("emergency");
@@ -201,7 +236,7 @@ void MissionManager::advanceWhenReady()
   }
   refreshLidarReady();
   if (!startupGnssReady()) return;
-  if (lidar_ready_ && localization_ready_ && current_state_ == State::IDLE) {
+  if (lidar_ready_ && localizationReady() && current_state_ == State::IDLE) {
     transitionTo(State::READY);
   }
 
@@ -216,7 +251,7 @@ void MissionManager::advanceWhenReady()
     return;
   }
 
-  if (current_state_ == State::READY && lidar_ready_ && localization_ready_) {
+  if (current_state_ == State::READY && lidar_ready_ && localizationReady()) {
     start_requested_ = false;  // 用后即清，避免 GO 重放再次触发
     RCLCPP_INFO(
       get_logger(), "RES start command accepted (mission_mode=%u).",
@@ -282,7 +317,7 @@ void MissionManager::publishState()
     " lidar_ready=" + std::to_string(lidarReady()) +
     " gnss_status=" + std::to_string(gnss_status_) +
     " gnss_ready=" + std::to_string(startupGnssReady()) +
-    " localization_ready=" + std::to_string(localization_ready_) +
+    " localization_ready=" + std::to_string(localizationReady()) +
     " map_closed=" + std::to_string(map_closed_) +
     " map_quality=" + std::to_string(map_quality_ok_) +
     " centerline_ready=" + std::to_string(global_centerline_ready_) +
@@ -339,16 +374,28 @@ void MissionManager::onLapCount(const std_msgs::msg::UInt32::SharedPtr msg)
 
 void MissionManager::onEmergency(const std_msgs::msg::Bool::SharedPtr msg)
 {
-  if (msg->data) {
-    RCLCPP_WARN(get_logger(), "EMERGENCY triggered!");
-    transitionTo(State::EMERGENCY);
+  if (msg->data) latchEmergency({"external"}, false);
+}
+
+void MissionManager::latchEmergency(const std::vector<std::string> & failures, bool report)
+{
+  if (current_state_ == State::EMERGENCY) return;
+  sensor_fault_ = true;
+  start_requested_ = false;
+  RCLCPP_ERROR(get_logger(), "Emergency latched: %s", failures.front().c_str());
+  transitionTo(State::EMERGENCY);
+  publishDevicesInspection(false, failures);
+  if (report) {
+    std_msgs::msg::Bool emergency;
+    emergency.data = true;
+    emergency_pub_->publish(emergency);
   }
 }
 
 void MissionManager::onStartCommand(const std_msgs::msg::Bool::SharedPtr msg)
 {
-  if (manual_record_mode_) return;
-  if (!msg->data) return;
+  if (manual_record_mode_ || !msg->data ||
+    (current_state_ != State::IDLE && current_state_ != State::READY)) return;
   ++go_received_count_;
   start_requested_ = true;
   advanceWhenReady();
@@ -404,44 +451,31 @@ void MissionManager::onMissionComplete(const std_msgs::msg::Bool::SharedPtr msg)
 
 void MissionManager::selfCheckTick()
 {
+  if (sensor_fault_) return;
   if (brake_bench_mode_) {
-    publishDevicesInspection(current_state_ != State::EMERGENCY, {});
+    publishDevicesInspection(true, {});
     return;
   }
   refreshLidarReady();
-  if (sensor_fault_) return;  // 故障已锁存，保持 EMERGENCY
-  const bool any_checked = check_lidar_ || check_imu_ || check_camera_;
-  if (!any_checked) return;  
-  const double up = (now() - startup_time_).seconds();
-
-  const auto offline = [&](const rclcpp::Time & last, bool enabled) {
-    if (!enabled) return false;
-    if (last.nanoseconds() == 0) return up > selfcheck_grace_sec_;
-    return (now() - last).seconds() > sensor_timeout_sec_;
-  };
-  const bool lidar_off = offline(lidar_last_seen_, check_lidar_);
-  const bool imu_off   = offline(imu_last_seen_,   check_imu_);
-  const bool cam_off   = offline(camera_last_seen_, check_camera_);
+  if (!check_lidar_ && !check_imu_ && !check_camera_) return;
+  const bool grace = startup_.alive(selfcheck_grace_sec_);
+  const auto t = now();
+  const bool lidar_off = check_lidar_ && (lidar_.seen() ? !lidar_.fresh(t, sensor_timeout_sec_) : !grace);
+  const bool imu_off = check_imu_ && (gnss_.seen() ? !gnss_.alive(sensor_timeout_sec_) : !grace);
+  const bool cam_off = check_camera_ && (camera_.seen() ? !camera_.fresh(t, sensor_timeout_sec_) : !grace);
 
   if (lidar_off || imu_off || cam_off) {
-    sensor_fault_ = true;
-    RCLCPP_ERROR(get_logger(), "Sensor self-check FAILED. EMERGENCY.");
-    transitionTo(State::EMERGENCY);
     std::vector<std::string> failures;
     if (lidar_off) failures.push_back("lidar");
     if (imu_off)   failures.push_back("imu");
     if (cam_off)   failures.push_back("camera");
-    publishDevicesInspection(false, failures);  // 通知 can_interface → Signal3=0 → VCU 切 EMERGENCY
-    std_msgs::msg::Bool emergency;
-    emergency.data = true;
-    emergency_pub_->publish(emergency);
+    latchEmergency(failures, true);
     return;
   }
 
   const bool all_seen =
-    (!check_lidar_  || lidar_last_seen_.nanoseconds() != 0) &&
-    (!check_imu_    || imu_last_seen_.nanoseconds() != 0) &&
-    (!check_camera_ || camera_last_seen_.nanoseconds() != 0);
+    (!check_lidar_ || lidar_valid_) && (!check_imu_ || gnss_.seen()) &&
+    (!check_camera_ || camera_valid_);
   if (all_seen) {
     publishDevicesInspection(true, {});
   }

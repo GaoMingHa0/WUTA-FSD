@@ -2,7 +2,9 @@
 
 > 代码基线：`GaoMingHa0/WUTA-FSD`，分支 `mpc_test`（与 `origin/mpc_test` 同步）。以当前工作区源码为准。
 >
-> 说明：本文结论来自源码（`ros2_ws/src`）与 yaml 实参，不采信 README 中已过期的描述。仓库内共有 15 个自建 ROS2 包；`kiss-icp`、`robot_localization` 为已初始化的 git 子模块（`robot_localization` 钉在 3.5.4，`8696ee5`），`zed_wrapper`、`rslidar_sdk` 由外部提供。对这两个外部件的描述依据是**接口行为与 yaml 实参**，不是其源码正文。
+> 说明：本文保留 FSD 独立感知、建图和硬件链路；运行保护按闭环方案约定描述，不代表实车已验证。WUTA 顶层仿真仅用赛道 YAML 真值锥桶地图（蓝左黄右、红起终区、橙起终线），不启动检测、上色、融合或建图，不读取参考轨迹。中心线仍由规划生成，定位仍走模拟 INS、EKF 和定位管理，点云供自检、KISS 和显示。
+>
+> 仓库内共有 15 个自建 ROS2 包；`kiss-icp`、`robot_localization` 为已初始化的 git 子模块（`robot_localization` 钉在 3.5.4，`8696ee5`），`zed_wrapper`、`rslidar_sdk` 由外部提供。对这两个外部件的描述依据是**接口行为与 yaml 实参**，不是其源码正文。
 
 ***
 
@@ -22,7 +24,7 @@
 | 规划 | `boundary_detector` | 锥桶地图 → 赛道中心线 + 路径置信度 |
 | 规划 | `path_generator` | 中心线 + 赛项配置 → 带目标速度的最终航点 |
 | 控制 | `controller` | 航点 → LTV-MPC 转角/加速度请求 + PID 纵向 → `Command` |
-| 系统 | `mission_manager` | 全局状态机、圈数、地图质量门、自检与急停 |
+| 系统 | `mission_manager` | 全局状态机、消费圈次和地图质量结论、自检与急停 |
 | 系统 | `can_interface` | ROS ↔ CAN 双向桥（VCU 模式、RES 发车/急停、控制帧） |
 | 公共 | `wuta_msgs` / `autoware_msgs` | 自定义消息（`MissionState`、`ConeMap`、`Command`、`Lane`…） |
 | 公共 | `wuta_tools` | 仅 `CMakeLists.txt` + `package.xml`，空壳占位，无节点 |
@@ -192,7 +194,7 @@ IDLE(0) ──► READY(1) ──GO──► EXPLORE(3) ──地图闭环──
 - 单步位移 ≤ `linear_step_margin = 0.75 m`、偏航增量 ≤ `yaw_step_margin = 0.35 rad`；
 - 与 INS 的速度分歧 ≤ `max_ins_speed_disagreement = 5.0 m/s`、偏航角速度分歧 ≤ `1.0 rad/s`；
 - 绝对速度 ≤ 20 m/s、偏航角速度 ≤ 3 rad/s；
-- INS 超时 `ins_timeout = 0.25 s` 后改为"仅几何自检"模式。
+- 保留 `ins_timeout = 0.25 s` 的 INS 对齐窗及增量限制，超窗仅做几何自检；旧帧不得覆盖基线。
 
 输出是**车体系速度**（`vx, vy, vyaw`），不含位姿——KISS 的全局位姿**永远不参与**融合，避免与 INS 的绝对位姿打架。
 
@@ -219,11 +221,11 @@ IDLE(0) ──► READY(1) ──GO──► EXPLORE(3) ──地图闭环──
 
 ### 2.6 `localization_manager`（151 行）
 
-**职责**：把两个定位源收敛成"一个位姿 + 两个状态位"，下游完全不需要知道当前用哪个源。
+**职责**：选择 EKF/NDT 定位源，独占位姿、就绪、置信度、`/system/localization_mode` 和正式 `/system/lap_count` 发布。
 
 | 方向 | 话题 | 说明 |
 | --- | --- | --- |
-| 订阅 | `/system/mission_state` | 读 `localization_mode`（`LOC_KISS_ICP=0` / `LOC_NDT=1`）与 `state` |
+| 订阅 | `/system/mission_state` | 按任务阶段选择定位源，状态消息中的 `localization_mode` 为兼容字段 |
 | 订阅 | `/odometry/filtered` | EKF 位姿（KISS 模式） |
 | 订阅 | `/ndt/pose` | NDT 位姿（NDT 模式） |
 | 发布 | `/localization/pose` | `PoseStamped`，**`frame_id` 强制写成 `"map"`** |
@@ -235,8 +237,8 @@ IDLE(0) ──► READY(1) ──GO──► EXPLORE(3) ──地图闭环──
 **三个不显眼但重要的行为**
 
 1. **置信度公式**：`exp(-0.5·(σx²+σy²) - 2·σyaw²)`，直接由 EKF 协方差算出，NDT 模式恒为 1.0（`PoseStamped` 不带协方差）。
-2. **进入 `EMERGENCY` / `FINISH` 立刻置不可用**，但**仍继续转发位姿**——因为车还在滑行，`driven_trajectory_viz` 需要位姿来画轨迹。
-3. **非有限位姿直接拒收**并置 `ready=false`，不把 NaN 传给规划/控制。
+2. 进入 `EMERGENCY` / `FINISH` 置不可用；正常完赛后停发定位不触发驾驶超时。
+3. 校验 EKF/NDT 采样戳、有限性、姿态和 frame；EKF 模式同时监视 `/chcnav/odometry`，不能只靠预测续期。无效即撤销 ready，不能用缓存恢复。仅合格位姿参与正式计圈，按采样时间计时，失效间隔不补算过线。
 
 ***
 
@@ -251,7 +253,7 @@ IDLE(0) ──► READY(1) ──GO──► EXPLORE(3) ──地图闭环──
 
 参数：`ndt_resolution = 1.0 m`、`max_iterations = 30`、`transform_epsilon = 0.01`、`scan_voxel_size = 0.5`，`map_saver` 以 0.2 m 体素、0.5 m 累积间距落盘。
 
-**重要事实**：`mission_manager.yaml` 里 `use_ndt_race_localization = false`，所以**比赛圈仍用 KISS/EKF 定位，NDT 链路实际上没有进入运行路径**。代码保留但不生效——排查定位问题时不要往 NDT 上找。
+**重要事实**：`localization_manager.yaml` 里 `prefer_ndt_in_race = false`，所以**比赛圈仍用 KISS/EKF 定位，NDT 链路实际上没有进入运行路径**。代码保留但不生效——排查定位问题时不要往 NDT 上找。
 
 ***
 
@@ -351,6 +353,8 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 **速度规划**（`TRACKDRIVE` 核心）：重采样（0.5 m）补端点后做三遍三点平滑（端点固定，只在这一处平滑），先算有符号曲率 `κ`，按 `v = sqrt(a_lat/|κ|)` 限速，再与 `max_velocity` 取小、与 `min_velocity` 取大；随后叠三层帽子——起步限速（前 5 m 内 3.0 m/s）、短中心线/低置信度（`degraded_velocity = 3.0`）、置信度线性插值（`slow_threshold 0.45 ~ full_threshold 0.75`）。有符号 `κ` 写入每个航点的 `twist.angular.z` 供 MPC 直接使用（固定几何路径在生成后统一计算一次）；`linear.x` 是唯一目标速度来源。
 
+**参考时效**：只用有效位姿锚定、匹配和更新进度；在线局部路径沿用源戳，拒收异常中心线后不得给旧路径改戳。静态地图、冻结全局线、已确定的固定赛项几何和圈次事件不按连续流超时；生成新控制参考仍需任务、定位和进度有效。保留加速方向拟合 1 s 观测窗。
+
 **固定路径关键设计**：`*_path_ready` 标志确保固定几何**只在启动时转换一次**，之后车怎么动都不重算终点——否则加速赛的终点会随定位漂移一起漂。
 
 ***
@@ -363,7 +367,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | 订阅 | `/chcnav/velocity` | 纵向速度（用于 PID 反馈） |
 | 订阅 | `/planning/final_waypoints` | 航点 |
 | 订阅 | `/system/mission_state` | 赛项参数切换、状态门控 |
-| 订阅 | `/system/emergency`（latched） | 急停 |
+| 订阅 | 收发 | `/system/emergency`（latched） | 急停；仅上报首次本地故障 |
 | 发布 | `/control/command` | `Command{speed, angle, throttle_brake}` |
 | 发布 | `/system/mission_complete` | `Bool` |
 | 发布 | `/control/target_viz` | `path` 路径箭头（按 MPC 处理后速度着色）+ `prediction` 预测 + `matched` 匹配点 |
@@ -375,10 +379,11 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 - 参考匹配：`MpcReferenceBuilder` 在 `projection_window = 8 m` 内按航向门限 `heading_gate = 1.4 rad` 投影取单调进度 `s`；曲率优先读航点 `twist.angular.z` 透传的有符号 κ，缺失（`|κ| ≤ 1e-6`）时回退 `curvature_window` 差分。
 - 参数：顶层 `mpc.*` 为四赛项共用基线，`<赛项>.mpc.*` 只写差异键；`max_steer` / `max_steer_rate` 由 `vehicle.max_steer_angle` 与 `control.max_steering_rate_deg_s` 派生。启动时扫描参数 overrides，未知 MPC 键或残留 `pure_pursuit` 键直接抛异常。
 - 纵向：MPC 输出的 `ax` 按控制周期积分成速度请求（相对实测速度受 `mpc.actuation.speed_error_limit` 与 `max_speed` 约束），再经各赛项速度 PID 转为驱动/制动开度；转角直接以度下发，`TwistFilter` 仅用于 `INSPECTION`。
-- 失败策略：匹配/QP 任一失败只打印 `MPC stopped: <reason>`，清空已施加控制与积分，直接下发全制动开度 `-brake_max_opening`，不复用上一拍正驱动；可视化只对 `prediction` 发 `DELETEALL`，保留上一帧 `path`/`matched`。
+- 失败策略：无效参考禁正驱动；单次求解失败纵向中位，短时保持最近有效转角并按原限制限幅，无历史归中。连续 0.5 s 无有效解上报控制故障，仅成功求解重置计时；可视化只对 `prediction` 发 `DELETEALL`，保留上一帧 `path`/`matched`。
 - 可视化：控制侧按 `visualization.publish_rate_hz = 10 Hz` 节流发布 `/control/target_viz`（仅成功解时刷新 `path` 箭头与匹配点）；规划侧不再发布 `/planning/final_waypoints_viz`，最终路径统一在控制侧绘制。
 - `INSPECTION`：不读航点，按 `inspection.throttle / steer_amplitude / steer_period / duration` 自走正弦；
-- `EMERGENCY`：输出零指令（`speed = 0, angle = 0`，`computeThrottleBrake` 在 `emergency_` 置位时直接返回 `0`）。注意 `throttle_brake = 0` 对应 `S1 = 32767`，是**中位**——既不驱动也不制动，软件只是"松手"，真正的制动由 RES 硬件急停链路完成；
+- 普通驾驶每周期检查状态、定位、速度和最终路径。首次等待必需路径最多 `mpc.reference.path_timeout`（默认 0.5 s），期间禁驱，空路径、无效路径和重放不续期。超时独立上报，不等任务机响应。
+- 收到急停事件、`EMERGENCY` 或本地确认故障时，清 PID/MPC 请求，绕过 PID 直接发**一次**带当前戳的 `speed=angle=throttle_brake=0`，随后所有入口停发。中位不是制动；紧急制动由 VCU 执行，正常 PID 制动、赛项停车和 `FINISH` 完成信号保留。
 - `mission_complete`：非循迹赛项到达终点/完成刹停后置真，由 `mission_manager` 消费（**`TRACKDRIVE` 下被忽略**，以 `lap_count` 为准）。
 
 ***
@@ -390,34 +395,35 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | 话题 | 频率 / QoS | 作用 |
 | --- | --- | --- |
 | `/system/mission_state` | 10 Hz | 全局状态与模式广播 |
-| `/system/lap_count` | 事件 + latched | 圈数 |
 | `/system/devices_inspection` | 1 Hz | 自检结论（`ok` + 失败项列表） |
 | `/system/emergency` | 事件 + latched | 急停 |
 
 <!--editor-kit-table-meta=%7B%22version%22%3A1%2C%22cells%22%3A%5B%7B%22row%22%3A3%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E8%87%AA%E6%A3%80%E7%BB%93%E8%AE%BA%EF%BC%88%22%7D%2C%7B%22insert%22%3A%22ok%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%2B%20%E5%A4%B1%E8%B4%A5%E9%A1%B9%E5%88%97%E8%A1%A8%EF%BC%89%5Cn%22%7D%5D%7D%5D%7D-->
 
-**订阅**：`/mapping/cone_map`、`/system/emergency`（自己发也自己收，幂等）、`/system/mission_mode_cmd`、`/system/start_command`、`/system/mission_complete`、`/ndt/map_ready`、`/planning/global_centerline_ready`、`/localization/pose`、`/system/localization_confidence`、`/system/localization_ready`，以及三个心跳：`/rslidar_points`、`/chcnav/devpvt`、`/zed/zed_node/rgb/image_rect_color`。
+**订阅**：`/mapping/cone_map`、`/system/emergency`（自己发也自己收，幂等）、`/system/mission_mode_cmd`、`/system/start_command`、`/system/mission_complete`、`/system/lap_count`、`/planning/global_centerline_ready`、`/system/localization_ready`，以及启用的心跳：`/rslidar_points`、`/chcnav/gnss_status`、`/zed/zed_node/rgb/image_rect_color`。顶层仿真覆盖雷达为 `/hesai/pandar`、`check_camera=false`。
 
 **状态推进条件（源码级）**
 
 | 迁移 | 必要条件 |
 | --- | --- |
 | `IDLE→READY` | 雷达心跳 + 定位 ready + GNSS 状态正常 |
-| `READY→EXPLORE` | 已选模式 + GO（GO 用后即清） |
+| `READY→EXPLORE` | 已选模式 + 新鲜定位 ready 和 GNSS=4 + GO（用后即清） |
 | `→INSPECTION` | 模式 = inspection 且收到 GO（IDLE 也放行） |
 | `EXPLORE→MAPPING_DONE` | `cone_map.is_closed == true` 且模式 = TRACKDRIVE |
-| `MAPPING_DONE→RACE` | 地图闭环 + 地图质量 + `global_centerline_ready` + 定位在时限内且置信度 ≥ 0.45 + `lap_count ≥ 1` + GNSS 正常 |
+| `MAPPING_DONE→RACE` | 地图闭环 + 地图质量 + `global_centerline_ready` + 新鲜定位 ready + `lap_count ≥ 1` + 新鲜 GNSS=4 |
 | `RACE→FINISH` | `lap_count ≥ trackdrive_finish_laps(3)` |
 | `任意→EMERGENCY` | `/system/emergency` 置位，或自检失败 |
 
 <!--editor-kit-table-meta=%7B%22version%22%3A1%2C%22cells%22%3A%5B%7B%22row%22%3A4%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22cone_map.is_closed%20%3D%3D%20true%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E4%B8%94%E6%A8%A1%E5%BC%8F%20%3D%20TRACKDRIVE%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A5%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E5%9C%B0%E5%9B%BE%E9%97%AD%E7%8E%AF%20%2B%20%E5%9C%B0%E5%9B%BE%E8%B4%A8%E9%87%8F%20%2B%20%22%7D%2C%7B%22insert%22%3A%22global_centerline_ready%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%2B%20%E5%AE%9A%E4%BD%8D%E5%9C%A8%E6%97%B6%E9%99%90%E5%86%85%E4%B8%94%E7%BD%AE%E4%BF%A1%E5%BA%A6%20%E2%89%A5%200.45%20%2B%20%22%7D%2C%7B%22insert%22%3A%22lap_count%20%E2%89%A5%201%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%2B%20GNSS%20%E6%AD%A3%E5%B8%B8%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A7%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%2Fsystem%2Femergency%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E7%BD%AE%E4%BD%8D%EF%BC%8C%E6%88%96%E8%87%AA%E6%A3%80%E5%A4%B1%E8%B4%A5%5Cn%22%7D%5D%7D%5D%7D-->
 
-**地图质量门 `coneMapQualityPasses`**：红 ≥ 12、蓝 ≥ 12、色平衡 `min/max ≥ 0.35`、平均置信度 ≥ 0.40。这道门决定了"建图圈跑完能不能进比赛圈"。
+任务机消费地图源给出的 `ConeMap.quality_ok` 和定位管理给出的正式圈次，完成圈数及自检周期只读 [mission_manager.yaml](../ros2_ws/src/system/mission_manager/config/mission_manager.yaml)。
 
-**圈数判定**（不是简单看坐标）：首次进入 `TRACKDRIVE` 时用车位姿建立参考点；只有满足以下全部才计一圈——
+**定位管理的圈数判定**：首次进入 `TRACKDRIVE` 时用车位姿建立参考点；只有满足以下全部才计一圈——
 距离起点 ≥ `lap_arm_distance(10 m)` 才"解锁"；沿参考朝向纵向分量由负变正；横向偏移 ≤ `lap_line_half_width(4 m)`；累计里程 ≥ `lap_min_distance(30 m)`；单圈时长 ≥ `10 s`；航向误差 ≤ 75°。单帧位姿跳变 > 5 m 不计入里程。
 
-**自检**：1 Hz；雷达/IMU/相机任一超过 `sensor_timeout(2.0 s)` 无数据（首次上线给 `grace 4.0 s`）即锁存故障 → 发 `EMERGENCY` + `DevicesInspection(false, failures)`。
+**自检与授权**：启动宽限 4 s、自检发布周期 1 s；普通驾驶（`EXPLORE/MAPPING_DONE/RACE`）由输入回调和 100 ms 状态周期检查，不等下轮自检，跨状态不重置计时。异常立即撤销许可，Controller 和 CAN 接口都必须收到新鲜 true 才可正驱动，不解析 `description`。恢复须有新有效控制，禁止重放旧请求。许可流断流 0.5 s 按状态失联处理；收到 false 本身不启动急停倒计时，不缩短 GNSS 的 2 s 窗口。
+
+各故障源仅首次上报本地故障，不转发收到的急停。任务机锁存 `EMERGENCY`，撤销 GO 和许可，发布一次自检失败，此后不再报成功。
 
 ***
 
@@ -429,7 +435,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 | ID | 方向 | 周期 | 内容 |
 | --- | --- | --- | --- |
-| `0x210` | 工控机→VCU | 100 ms | 控制帧：`S1` 纵向、`S2` 横向、`S3` 上线、`S4` 任务完成 |
+| `0x210` | 工控机→VCU | 100 ms 保活 | 标准帧 `DLC=8`：`S1` 纵向、`S2` 横向、`S3` 上线、`S4` 任务完成 |
 | `0x301` | 工控机→VCU | 50 ms | 上线心跳，`DLC=1`，`Data[0]=0x01/0x00` |
 | `0x501` | VCU→工控机 | 事件 | 任务模式：`2=accel, 3=trackdrive, 4=skidpad, 5=ebs, 6=inspection, 1=有人驾驶(忽略)` |
 | `0x211` | VCU→工控机 | 事件 | 整车状态，`Byte1` 由 `7→8` 表示无人自检完成 |
@@ -455,8 +461,9 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 - **模式保活**：VCU 的档位是"电平"信号（一直重发同一值），而 ROS 侧只在变化沿转发一次；若 `mission_manager` 晚启动就永远收不到 → 以 `mode_repeat_period_sec = 1.0 s` 周期重发当前档位。
 - **模式缓存**：`/run/zlgcan_bridge` 目录保存桥会话的当前档位，`bootstrap_wait_sec = 2.0 s` 内恢复；**只恢复模式，不恢复 GO/急停**。
-- **发送门控 `tx_armed_`**：首份 `/system/devices_inspection` 到达前**不发控制帧**——因为开机默认 `S3=0` 会被 VCU 当自检故障。心跳帧不受此门控（启动即发，`S3` 同步自检结论）。
-- **纯转发原则**：`/control/command` 到手后不做任何裁决，纵向横向原样下发；急停归零由 `controller` 负责。
+- **发送门控**：首次自检通过前不发 `0x210`，心跳从启动即发。普通模式每次发送前及轮询时独立检查任务、许可与有效控制，未进入驾驶或许可缺失、过期、为 false 时禁止正驱动，清除不合法请求。
+- **急停**：RES `0x1E4=0x10`、自检失败、急停话题、`EMERGENCY` 或本地确认超时立即锁存，禁普通发送并清缓存，立即发 `0x301=0`。仅已开控制发送门时发一次中位离线 `0x210`（`7F FF 7F FF 00 00 00 00`），此后停发 `0x210`，每 50 ms 继续发 `0x301=0`。中位帧发送失败、再次自检成功、GO 或迟到控制均不解锁。CAN 与 Controller 各自首次获知时执行一次，不依赖 DDS 跨话题顺序。
+- **例外**：`receive_only` 零发送；手动记录不发车；车检不强加路径、定位门槛；制动台架保留专用联锁和中位保护，不启用直发电机。上述 GO 等待为实车门控；仿真仅模拟 VCU 等待 5 s。
 
 ***
 
@@ -466,7 +473,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 | 消息 | 关键字段 | 约定 |
 | --- | --- | --- |
-| `MissionState` | `state`、`mission_mode`、`localization_mode`、`description`、`brake_bench_mode` | 三个枚举相互独立；`state` 管流程，`mission_mode` 管算法参数，`localization_mode` 管定位源 |
+| `MissionState` | `state`、`mission_mode`、`localization_mode`、`description`、`brake_bench_mode` | 三个枚举相互独立；`state` 管流程，`mission_mode` 管算法参数，`localization_mode` 兼容回显定位管理的选择 |
 | `Cone` | `position`、`color(0~4)`、`confidence` | 颜色常量全局统一：RED0/YELLOW1/BLUE2/ORANGE3/UNKNOWN4 |
 | `ConeArray` | `header.frame_id` | 三段（雷达→融合）全程都是**传感器系**（`rslidar`）；只有 `ConeMap` 才换到 `map` |
 | `ConeMap` | `red/blue/yellow/orange/unknown_cones`、`is_closed` | 按颜色分桶（不是一维数组），下游要按桶取；`frame_id` 固定 `map` |
@@ -486,7 +493,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | `/perception/camera/cones` | `CameraConeDetectionArray` | stereo_adapter | detection_fusion | 随图像帧率 | 默认 |
 | `/perception/camera/camera_info` | `CameraInfo` | stereo_adapter | detection_fusion | 随图像 | 默认 |
 | `/perception/fused/cones` | `ConeArray` | detection_fusion | cone_map_builder（remap） | 10 Hz | 默认 |
-| `/mapping/cone_map` | `ConeMap` | cone_map_builder | boundary_detector、mission_manager | **5 Hz** | 默认 |
+| `/mapping/cone_map` | `ConeMap` | cone_map_builder 或顶层仿真的 track_truth_map_publisher（二选一） | boundary_detector、mission_manager | 建图 5 Hz | 默认 |
 | `/planning/centerline` | `Lane` | boundary_detector | path_generator | 随地图 5 Hz | 默认 |
 | `/planning/global_centerline_ready` | `Bool` | boundary_detector | path_generator、**mission_manager** | 事件 | **latched** |
 | `/planning/path_confidence` | `Float32` | boundary_detector | path_generator | 事件 | **latched** |
@@ -496,13 +503,13 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 | `/system/localization_confidence` | `Float32` | localization_manager | path_generator、mission_manager | 50 Hz | 默认 |
 | `/control/command` | `Command` | controller | can_interface、path_generator(记录) | **50 Hz** | 默认 |
 | `/system/mission_state` | `MissionState` | mission_manager | **所有节点** | **10 Hz** | 默认 |
-| `/system/lap_count` | `UInt32` | mission_manager | cone_map_builder、path_generator | 事件 | **latched** |
-| `/system/devices_inspection` | `DevicesInspection` | mission_manager | can_interface | 1 Hz | 默认 |
-| `/system/emergency` | `Bool` | mission_manager、can_interface | controller、mission_manager | 事件 | **latched** |
+| `/system/lap_count` | `UInt32` | localization_manager | mission_manager、地图源、path_generator | 事件 | **latched** |
+| `/system/devices_inspection` | `DevicesInspection` | mission_manager | can_interface | 1 Hz，失败一次 | 默认 |
+| `/system/emergency` | `Bool` | mission_manager、can_interface、controller | controller、mission_manager、can_interface | 首次本地故障 | reliable、transient_local、深度 1 |
 | `/system/mission_mode_cmd` | `String` | can_interface | mission_manager | 1 Hz 保活 | 默认 |
 | `/system/start_command` | `Bool` | can_interface | mission_manager | 事件（不重放） | 默认 |
 | `/system/mission_complete` | `Bool` | controller | mission_manager | 事件 | 默认 |
-| `/chcnav/odometry` | `Odometry` | CHC 驱动 | EKF(odom1)、sanitizer | ~50 Hz | 默认 |
+| `/chcnav/odometry` | `Odometry` | CHC 驱动或模拟 INS | EKF(odom1)、sanitizer、localization_manager | ~50 Hz | 默认 |
 | `/chcnav/velocity` | `TwistStamped` | CHC 驱动 | controller、path_gen(记录) | ~50 Hz | 默认 |
 | `/odometry/filtered` | `Odometry` | EKF | localization_manager、map_saver | 50 Hz | 默认 |
 | `/kiss/odometry_sanitized` | `Odometry` | sanitizer | EKF(odom0) | 10 Hz | 默认 |
@@ -511,7 +518,7 @@ closure_score = 1 - 最佳闭合距离 / global_max_closure_distance(8 m)
 
 **① `mission_state` 是广播总线，不是点对点指令**
 
-它同时承担四种语义：流程闸门（该不该动）、赛项参数（用哪套增益）、定位源选择、可视化标注。任何模块只要读错一次 `mission_mode` 就会用错整套参数。修改它的枚举必须全仓库同步。
+它同时承担三种语义：流程状态、赛项参数（用哪套增益）、定位模式回显、可视化标注。任何模块只要读错一次 `mission_mode` 就会用错整套参数。修改它的枚举必须全仓库同步。
 
 **② `global_centerline_ready` 一个信号、三个消费者**
 
@@ -550,7 +557,9 @@ map ──?──► odom ──(EKF, 50 Hz)──► base_link ──► rslida
 - 结果：`cone_map_builder` 的 `lookupTransform("map", "rslidar")` 必须依赖外部 launch 提供 `map→odom`（identity 静态变换，或 ZED 的 `publish_map_tf`）。**部署时若漏了这一步，建图会一直卡在"TF lookup failed"，地图永远不发布**——这是最容易漏的启动项。
 - 融合用的静态外参在 `calibration` yaml 里，launch 断言雷达 frame 必须叫 `rslidar`。
 
-### 3.6 端到端时序（从按 GO 到跑完一圈）
+### 3.6 端到端时序（独立感知建图链路）
+
+下图为正常流程，正开度必须同时满足任务状态、定位、速度和路径有效。顶层仿真由 `track_truth_map_publisher` 唯一发布 `/mapping/cone_map`，不经过图中的检测、融合和建图。
 
 ```
 RES 按 GO
@@ -578,19 +587,22 @@ can_interface ──/system/start_command──► mission_manager
                                                                             MAPPING_DONE → RACE
 ```
 
-一个典型控制环的延迟预算：点云 100 ms（10 Hz）→ 检测 ~20 ms → 融合 30 ms（sync slop）→ 建图 200 ms（5 Hz 发布）→ 中心线 ~5 ms → 规划 100 ms → 控制 20 ms → CAN 100 ms（0x210 周期）≈ **单程 0.4~0.5 s**。这就是为什么探索圈必须限在 1.5 m/s——延迟 × 速度 ≈ 0.7 m 的"看不见的距离"。
+一个典型控制环的延迟预算：点云 100 ms（10 Hz）→ 检测 ~20 ms → 融合 30 ms（sync slop）→ 建图 200 ms（5 Hz 发布）→ 中心线 ~5 ms → 规划 100 ms → 控制 20 ms → CAN 100 ms（0x210 周期）≈ **单程 0.4~0.5 s**。该估算不适用于真值地图仿真，也不是动态输入的超时宽限。
 
-### 3.7 谁保护谁（失效链路）
+### 3.7 普通驾驶时效与失效链路
+
+带 Header 的动态输入用 ROS 时间检查采样年龄，拒绝非法、零、过期或超前超过 50 ms 的戳，小幅超前按年龄 0。重复、倒序和坏帧不续期。断流、启动宽限和持续故障用单调时钟独立定期检查，ROS 时间暂停仍生效；源年龄或接收间隔任一超限即失效，从最后有效输入计，不叠加宽限。无 Header 的 Bool/UInt8 分记最后接收及有效值。时间跳变后重建定位、进度和许可，不清锁存；显式撤权和急停优先。
 
 | 失效 | 第一道防线 | 第二道防线 | 最终结果 |
 | --- | --- | --- | --- |
-| 雷达掉线 | `mission_manager` 心跳 2 s | → `EMERGENCY` | `controller` 输出中位（纵向 32767），RES 硬件链路制动 |
-| 相机掉线 | 同上（相机也算必检设备） | → `EMERGENCY` | 同上 |
+| 已启用传感器断流、GNSS 非 4 | 发现异常立即禁正驱动 | `sensor_timeout_sec=2.0 s`，重复非 4 不续期 | FSD 退出，VCU 紧急制动 |
 | 定位跳变 | `cone_map_builder` 暂停建图 | `sanitizer` 拒增量 | 地图不变差 |
-| 定位不可用 | `localization_manager` 置 `ready=false` | `path_generator` 降速/停车 | 车停 |
+| 定位不可用 | ready=false 立即禁正驱动 | 连续 false 或断流 0.5 s | 任务机锁存急停 |
+| 位姿、速度或最终路径无效 | Controller 禁正驱动 | 0.5 s | 独立退出并上报 |
 | 中心线差 | `path_confidence` 压速度帽 | `degraded_velocity = 1.0` | 慢速通过 |
-| 地图质量差 | `coneMapQualityPasses` 卡 `MAPPING_DONE→RACE` | 状态机停在原地 | 不进比赛圈 |
-| 控制指令冻结（controller 挂掉） | 无软件超时（非台架模式没有"命令超时归零"） | `can_interface` 持续重发最后一条 `Command` | **风险点**：指令被冻结在总线上，只能靠 RES 人工急停，建议比赛时列为检查项 |
+| 地图质量差 | `ConeMap.quality_ok=false` | 阻止 `MAPPING_DONE→RACE` | 不进比赛圈 |
+| 任务状态或许可流中断、有效控制断流 | CAN 接口独立监测 | 0.5 s 锁存上报 | 清缓存并按 2.13 退出 |
+| 模拟 VCU 心跳或控制监控 | 首次 `0x301=1` 前 0 仅表示未上线，禁 GO 和驱动 | 上线后 0 立即锁存，心跳及 GO 后有效控制各限 0.5 s，非法帧不续期 | 模拟 VCU 立即制动，车辆端另监控执行器断流 0.5 s |
 | 桥进程崩溃 | `mode_cache` 恢复档位 | GO 不恢复（需重按） | 不会自发车 |
 
 <!--editor-kit-table-meta=%7B%22version%22%3A1%2C%22cells%22%3A%5B%7B%22row%22%3A1%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22mission_manager%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E5%BF%83%E8%B7%B3%202%20s%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A1%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E2%86%92%20%22%7D%2C%7B%22insert%22%3A%22EMERGENCY%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A1%2C%22col%22%3A3%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22controller%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E8%BE%93%E5%87%BA%E4%B8%AD%E4%BD%8D%EF%BC%88%E7%BA%B5%E5%90%91%2032767%EF%BC%89%EF%BC%8CRES%20%E7%A1%AC%E4%BB%B6%E9%93%BE%E8%B7%AF%E5%88%B6%E5%8A%A8%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A2%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22%E2%86%92%20%22%7D%2C%7B%22insert%22%3A%22EMERGENCY%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A3%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22cone_map_builder%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E6%9A%82%E5%81%9C%E5%BB%BA%E5%9B%BE%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A3%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22sanitizer%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E6%8B%92%E5%A2%9E%E9%87%8F%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A4%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22localization_manager%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E7%BD%AE%20%22%7D%2C%7B%22insert%22%3A%22ready%3Dfalse%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A4%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22path_generator%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E9%99%8D%E9%80%9F%2F%E5%81%9C%E8%BD%A6%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A5%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22path_confidence%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E5%8E%8B%E9%80%9F%E5%BA%A6%E5%B8%BD%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A6%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22coneMapQualityPasses%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E5%8D%A1%20%22%7D%2C%7B%22insert%22%3A%22MAPPING_DONE%E2%86%92RACE%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A7%2C%22col%22%3A2%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22can_interface%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E6%8C%81%E7%BB%AD%E9%87%8D%E5%8F%91%E6%9C%80%E5%90%8E%E4%B8%80%E6%9D%A1%20%22%7D%2C%7B%22insert%22%3A%22Command%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%5Cn%22%7D%5D%7D%2C%7B%22row%22%3A8%2C%22col%22%3A1%2C%22ops%22%3A%5B%7B%22insert%22%3A%22*%22%2C%22attributes%22%3A%7B%22lmkr%22%3A%221%22%7D%7D%2C%7B%22insert%22%3A%22mode_cache%22%2C%22attributes%22%3A%7B%22inlineCode%22%3A%22true%22%7D%7D%2C%7B%22insert%22%3A%22%20%E6%81%A2%E5%A4%8D%E6%A1%A3%E4%BD%8D%5Cn%22%7D%5D%7D%5D%7D-->
@@ -598,6 +610,8 @@ can_interface ──/system/start_command──► mission_manager
 ***
 
 ## 四、配置一致性检查清单（实车启动前逐条核对）
+
+模拟 VCU 的停车结果不能替代实车验证。部署前须由实车 VCU 侧核对 `0x301=0`、心跳丢失、停发 `0x210` 和 RES 急停时的制动与锁存行为。
 
 | 检查项 | 期望 | 出错后果 |
 | --- | --- | --- |
@@ -641,7 +655,7 @@ can_interface ──/system/start_command──► mission_manager
 - 广播是 `mission_state`，它把"流程、赛项、定位源"三件事压在一个 10 Hz 消息里，所有节点靠它对齐；
 - 回路是 CAN：模式与发车从 VCU/RES 进来，控制帧出去，中间被 `go_gate`、心跳、模式保活三层保护。
 
-真正需要小心的地方不在算法，而在三处**隐式约定**：`map ≡ odom`（无 `map→odom` 变换）、`mission_mode` 即参数集（枚举一改全仓库联动）、latched 话题的"状态 vs 事件"区分（急停要锁存、GO 绝不能锁存）。
+真正需要小心的地方不在算法，而在三处**隐式约定**：`map ≡ odom`（顶层仿真发布静态 `map→odom`）、`mission_mode` 即参数集（枚举一改全仓库联动）、latched 话题的"状态 vs 事件"区分（急停要锁存、GO 绝不能锁存）。
 
 > （注：部分内容由豆包 AI 生成）
 
@@ -695,5 +709,5 @@ can_interface ──/system/start_command──► mission_manager
 
 ### 7.8 `planning` / `path_generator`
 
-- `boundary_detector` 以在线 `ConeMap` 红蓝配对生成局部中心线；局部配对连续失败 `local_pairing_min_streak`（默认 3）个周期才启用几何兜底，颜色严重失衡时立即启用；仍失败才用 Delaunay，且输出点数需达到 `delaunay_min_waypoints`（默认 3）。
+- `boundary_detector` 以在线 `ConeMap` 蓝黄配对生成局部中心线；局部配对连续失败 `local_pairing_min_streak`（默认 3）个周期才启用几何兜底，颜色严重失衡时立即启用；仍失败才用 Delaunay，且输出点数需达到 `delaunay_min_waypoints`（默认 3）。
 - 短兜底中心线在 `path_generator` 中按 `trackdrive.speed.degraded_velocity` 限速，并拒绝无车前目标点的反向路径，保持上一条有效路径。

@@ -5,6 +5,7 @@
 
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <wuta_tools/freshness.hpp>
 
 namespace kiss_icp_wrapper
 {
@@ -74,13 +75,15 @@ private:
 
   void onIns(const nav_msgs::msg::Odometry::SharedPtr msg)
   {
-    if (!poseIsFinite(msg->pose.pose)) return;
-    latest_ins_stamp_ = rclcpp::Time(msg->header.stamp);
-    latest_ins_speed_ = std::hypot(
-      msg->twist.twist.linear.x, msg->twist.twist.linear.y);
-    latest_ins_yaw_rate_ = msg->twist.twist.angular.z;
-    ins_ready_ = std::isfinite(latest_ins_speed_) &&
-      std::isfinite(latest_ins_yaw_rate_);
+    const auto & stamp = msg->header.stamp;
+    const auto & twist = msg->twist.twist;
+    const double speed = std::hypot(twist.linear.x, twist.linear.y);
+    if (!poseIsFinite(msg->pose.pose) || !std::isfinite(speed) || !std::isfinite(twist.angular.z) ||
+        stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
+        !ins_time_.accept(rclcpp::Time(stamp), now())) return;
+    latest_ins_stamp_ = rclcpp::Time(stamp);
+    latest_ins_speed_ = speed;
+    latest_ins_yaw_rate_ = twist.angular.z;
   }
 
   void onKiss(const nav_msgs::msg::Odometry::SharedPtr msg)
@@ -92,11 +95,13 @@ private:
       return;
     }
 
+    if (msg->header.stamp.sec < 0 || msg->header.stamp.nanosec >= 1000000000u) return;
     const rclcpp::Time stamp(msg->header.stamp);
+    const auto t = now();
     const double x = msg->pose.pose.position.x;
     const double y = msg->pose.pose.position.y;
     const double yaw = yawFromQuaternion(msg->pose.pose.orientation);
-    if (!std::isfinite(yaw)) return;
+    if (!std::isfinite(yaw) || !kiss_time_.accept(stamp, t)) return;
 
     if (!baseline_ready_) {
       gated_x_ = x;
@@ -120,7 +125,7 @@ private:
 
     double ins_speed_error = 0.0;
     double ins_yaw_rate_error = 0.0;
-    const bool ins_fresh = ins_ready_ &&
+    const bool ins_fresh = ins_time_.fresh(t) &&
       std::abs((stamp - latest_ins_stamp_).seconds()) <= ins_timeout_sec_;
     if (accepted && ins_fresh) {
       ins_speed_error = std::abs(step / dt - latest_ins_speed_);
@@ -193,7 +198,7 @@ private:
   double max_ins_yaw_rate_disagreement_{1.0};
 
   bool baseline_ready_{false};
-  bool ins_ready_{false};
+  wuta_tools::Freshness ins_time_, kiss_time_;
   double gated_x_{0.0};
   double gated_y_{0.0};
   double gated_yaw_{0.0};

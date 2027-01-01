@@ -14,6 +14,10 @@ using MissionState = wuta_msgs::msg::MissionState;
 
 namespace
 {
+bool validStamp(const std_msgs::msg::Header & header)
+{
+  return header.stamp.sec >= 0 && header.stamp.nanosec < 1000000000u;
+}
 }  // namespace
 
 ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
@@ -102,6 +106,8 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
   mission_sub_ = create_subscription<MissionState>(
     "/system/mission_state", 10,
     std::bind(&ControllerNode::onMissionState, this, std::placeholders::_1));
+  emergency_pub_ = create_publisher<std_msgs::msg::Bool>(
+    "/system/emergency", rclcpp::QoS(1).reliable().transient_local());
   emergency_sub_ = create_subscription<std_msgs::msg::Bool>(
     "/system/emergency", rclcpp::QoS(1).reliable().transient_local(),
     std::bind(&ControllerNode::onEmergency, this, std::placeholders::_1));
@@ -347,22 +353,22 @@ void ControllerNode::resetControlPipeline()
 {
   twist_filter_->reset();
   mpc_applied_.setZero();
+  mpc_speed_request_ = 0;
   mpc_speed_request_ready_ = false;
   if (mpc_reference_) mpc_reference_->reset();
 }
 
 void ControllerNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
-  if ((msg->header.frame_id!="map" ||
-      (now()-rclcpp::Time(msg->header.stamp)).seconds() < -0.05 ||
-      (now()-rclcpp::Time(msg->header.stamp)).seconds() > pose_timeout_sec_)) {
-    pose_ready_=false; return;
-  }
+  const auto t = now();
+  if (!checkDeadlines(t)) return;
   const auto & p = msg->pose.position;
   const auto & rotation = msg->pose.orientation;
   const double norm2 = rotation.x * rotation.x + rotation.y * rotation.y +
     rotation.z * rotation.z + rotation.w * rotation.w;
-  if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(norm2) || norm2 < 1e-12) {
+  if (msg->header.frame_id != "map" || !std::isfinite(p.x) || !std::isfinite(p.y) ||
+    !std::isfinite(p.z) || !std::isfinite(norm2) || norm2 < 1e-12 ||
+    !validStamp(msg->header) || !pose_time_.accept(msg->header.stamp, t)) {
     pose_ready_ = false;
     return;
   }
@@ -375,20 +381,17 @@ void ControllerNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg
     norm2 - 2.0 * (q.y * q.y + q.z * q.z));
 
   pose_ready_ = true;
-  last_pose_time_ = rclcpp::Time(msg->header.stamp);
 }
 
 void ControllerNode::onVelocity(const geometry_msgs::msg::TwistStamped::SharedPtr msg)
 {
-  if (((now()-rclcpp::Time(msg->header.stamp)).seconds() < -0.05 ||
-      (now()-rclcpp::Time(msg->header.stamp)).seconds() > 0.5 ||
-      (mpc_velocity_in_map_ && !pose_ready_))) {
-    speed_feedback_available_=false; return;
-  }
+  const auto t = now();
+  if (!checkDeadlines(t)) return;
   const double vx = msg->twist.linear.x;
   const double vy = msg->twist.linear.y;
   const double speed = std::hypot(vx, vy);
-  if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(speed)) {
+  if (!std::isfinite(speed) || (mpc_velocity_in_map_ && (!pose_ready_ || !pose_time_.fresh(t))) ||
+    !validStamp(msg->header) || !velocity_time_.accept(msg->header.stamp, t)) {
     speed_feedback_available_ = false;
     return;
   }
@@ -398,7 +401,6 @@ void ControllerNode::onVelocity(const geometry_msgs::msg::TwistStamped::SharedPt
     ? -std::sin(vehicle_state_.yaw)*vx + std::cos(vehicle_state_.yaw)*vy : vy;
   vehicle_state_.velocity = speed;
   speed_feedback_available_ = true;
-  last_speed_feedback_time_ = rclcpp::Time(msg->header.stamp);
 }
 
 double ControllerNode::computeSpeedPid(double target_speed)
@@ -428,10 +430,7 @@ double ControllerNode::computeSpeedPid(double target_speed)
 
 double ControllerNode::computeThrottleBrake(double target_speed)
 {
-  const double feedback_age = speed_feedback_available_
-    ? (now() - last_speed_feedback_time_).seconds() : 0.0;
-  const bool feedback_fresh = speed_feedback_available_ && std::isfinite(feedback_age) &&
-    feedback_age >= 0 && feedback_age <= 0.5;
+  const bool feedback_fresh = speed_feedback_available_ && velocity_time_.fresh(now());
   if (emergency_ || !feedback_fresh ||
     !std::isfinite(target_speed) || target_speed < 0) {
     if (!emergency_ && !feedback_fresh) {
@@ -447,23 +446,23 @@ double ControllerNode::computeThrottleBrake(double target_speed)
 
 void ControllerNode::onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg)
 {
-  if (msg->header.frame_id != "map") {
-    waypoints_ready_ = false;
-    RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "MPC requires waypoints in map frame");
-    return;
-  }
-  last_waypoints_time_ = rclcpp::Time(msg->header.stamp);
+  const auto t = now();
+  if (!checkDeadlines(t)) return;
+  waypoints_ready_ = false;
+  if (msg->header.frame_id != "map" || !validStamp(msg->header) || msg->waypoints.size() < 2) return;
+  const auto & first = msg->waypoints.front().pose.pose.position;
+  bool distinct = false;
   for (const auto & wp : msg->waypoints) {
-    if (!std::isfinite(wp.pose.pose.position.x) || !std::isfinite(wp.pose.pose.position.y) ||
-      !std::isfinite(wp.twist.twist.linear.x) || wp.twist.twist.linear.x < 0) {
-      waypoints_ready_ = false;
-      waypoints_.clear();
-      return;
-    }
+    const auto & p = wp.pose.pose.position;
+    const auto & v = wp.twist.twist;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+      !std::isfinite(v.linear.x) || v.linear.x < 0 || !std::isfinite(v.angular.z)) return;
+    distinct = distinct || std::hypot(p.x - first.x, p.y - first.y) >= 1e-5;
   }
+  if (!distinct || !path_time_.accept(msg->header.stamp, t, mpc_path_timeout_)) return;
   const bool changed = !isSamePath(msg->waypoints);
   waypoints_ = msg->waypoints;
-  waypoints_ready_ = !waypoints_.empty();
+  waypoints_ready_ = true;
   if (changed) {
     mission_complete_ = false;
   }
@@ -471,6 +470,19 @@ void ControllerNode::onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg)
 
 void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
 {
+  if (emergency_) return;
+  if (msg->state == MissionState::EMERGENCY) {
+    latchEmergency();
+    return;
+  }
+  const auto t = now();
+  if (!checkDeadlines(t)) return;
+  if (!brake_bench_mode_ && !msg->brake_bench_mode) {
+    mission_valid_ = msg->state <= MissionState::FINISH &&
+      msg->mission_mode <= MissionState::MISSION_EBS_TEST && validStamp(msg->header) &&
+      mission_time_.accept(msg->header.stamp, t);
+    if (!mission_valid_) return;
+  }
   const uint8_t prev_state = state_;
   const uint8_t prev_mission = mission_mode_;
   state_ = msg->state;
@@ -506,10 +518,17 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
     if (state_ != MissionState::EXPLORE) publishBenchCommand();
     return;
   }
-  enabled_ = (
-    msg->state == MissionState::EXPLORE ||
-    msg->state == MissionState::MAPPING_DONE ||
-    msg->state == MissionState::RACE);
+  const bool driving = state_ == MissionState::EXPLORE ||
+    state_ == MissionState::MAPPING_DONE || state_ == MissionState::RACE;
+  if (driving && !enabled_) {
+    driving_started_.touch();
+    if (!pose_time_.fresh(t)) {pose_time_.reset(); pose_ready_ = false;}
+    if (!velocity_time_.fresh(t)) {velocity_time_.reset(); speed_feedback_available_ = false;}
+    if (!path_time_.fresh(t, mpc_path_timeout_)) {path_time_.reset(); waypoints_ready_ = false;}
+  } else if (!driving) {
+    solve_failure_.reset();
+  }
+  enabled_ = driving;
 
   if (mission_mode_ != prev_mission) {
     resetControlPipeline();
@@ -543,7 +562,59 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
 
 void ControllerNode::onEmergency(const std_msgs::msg::Bool::SharedPtr msg)
 {
-  if (msg->data) emergency_ = true;
+  if (msg->data) latchEmergency();
+}
+
+void ControllerNode::latchEmergency(const char * fault)
+{
+  if (emergency_) return;
+  emergency_ = true;
+  enabled_ = false;
+  resetSpeedPid();
+  resetControlPipeline();
+  if (brake_bench_mode_ || bench_aborted_) {
+    bench_aborted_ = true;
+    publishBenchCommand();
+    return;
+  }
+  control_timer_->cancel();
+  autoware_msgs::msg::Command cmd;
+  cmd.header.stamp = now();
+  cmd.header.frame_id = "base_link";
+  cmd.speed = cmd.angle = cmd.throttle_brake = 0.0;
+  cmd_pub_->publish(cmd);
+  if (fault) {
+    RCLCPP_ERROR(get_logger(), "Controller emergency: %s", fault);
+    std_msgs::msg::Bool event;
+    event.data = true;
+    emergency_pub_->publish(event);
+  }
+}
+
+bool ControllerNode::checkDeadlines(const rclcpp::Time & t)
+{
+  if (emergency_) return false;
+  if (t < last_check_) {
+    resetControlPipeline();
+    resetSpeedPid();
+    pose_ready_ = speed_feedback_available_ = waypoints_ready_ = mission_valid_ = false;
+    pose_time_.reset();
+    velocity_time_.reset();
+    path_time_.reset();
+    mission_time_.reset();
+  }
+  last_check_ = t;
+  if (!enabled_) return true;
+  // Check before accepting a late sample as well as on the wall timer.
+  const auto expired = [&](const wuta_tools::Freshness & input, double timeout = 0.5) {
+    return input.seen() ? !input.fresh(t, timeout) : !driving_started_.alive(std::min(0.5, timeout));
+  };
+  if (expired(mission_time_)) latchEmergency("mission state timeout");
+  else if (expired(pose_time_)) latchEmergency("pose timeout");
+  else if (expired(velocity_time_)) latchEmergency("velocity timeout");
+  else if (expired(path_time_, mpc_path_timeout_)) latchEmergency("path timeout");
+  else if (solve_failure_.seen() && !solve_failure_.alive()) latchEmergency("MPC timeout");
+  return !emergency_;
 }
 
 void ControllerNode::controlLoop()
@@ -552,37 +623,22 @@ void ControllerNode::controlLoop()
     runBrakeBench();
     return;
   }
-  if (emergency_) {
-    resetControlPipeline();
-    publishZeroCommand(" [EMERGENCY zero hold]");
-    return;
-  }
-
-  if (state_ == MissionState::INSPECTION) {
+  const auto t = now();
+  if (!checkDeadlines(t)) return;
+  if (state_ == MissionState::INSPECTION && mission_valid_ && mission_time_.fresh(t)) {
     runInspection();
     return;
   }
-
-  const double pose_age = pose_ready_ ? (now() - last_pose_time_).seconds() : 0.0;
-  if (!enabled_ || !pose_ready_ || !waypoints_ready_ || pose_age < 0 || pose_age > pose_timeout_sec_) {
+  if (!enabled_ || mission_complete_ || !mission_valid_ || !pose_ready_ ||
+    !speed_feedback_available_ || !waypoints_ready_) {
     resetControlPipeline();
     publishZeroCommand(" [inactive/missing/stale input]");
     return;
   }
-  if (mission_complete_) return;
-
-  runMpc(now());
+  runMpc(t);
 }
 
 void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
-  const double velocity_age =
-      speed_feedback_available_ ? (loop_time - last_speed_feedback_time_).seconds() : 1e9;
-  const double path_age = (loop_time - last_waypoints_time_).seconds();
-  if (velocity_age < 0 || velocity_age > 0.5 || path_age < 0 || path_age > mpc_path_timeout_) {
-    resetControlPipeline();
-    publishZeroCommand(" [MPC stale input]");
-    return;
-  }
   const auto &mission = configFor(mission_mode_);
   std::vector<MpcPathPoint> path;
   path.reserve(waypoints_.size());
@@ -605,22 +661,26 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
     return;
   }
   auto result = mpc_->solve(measured, reference, mpc_applied_, mpc_control_dt_);
-  if (!result.success) {
+  if (!checkDeadlines(now()) || !mission_valid_) return;
+  if (!result.success || !result.input.allFinite()) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "MPC stopped: %s",
                          result.status.c_str());
-    // A stale or infeasible solution must never replay positive drive.
-    mpc_applied_.setZero();
+    if (!solve_failure_.seen()) solve_failure_.touch();
+    mpc_applied_[0] = std::clamp(mpc_applied_[0], -mpc_config_.max_steer, mpc_config_.max_steer);
+    mpc_applied_[1] = 0;
     mpc_speed_request_ready_ = false;
     resetSpeedPid();
     autoware_msgs::msg::Command cmd;
     cmd.header.stamp = loop_time;
     cmd.header.frame_id = "base_link";
-    cmd.throttle_brake = -brake_max_opening_;
+    cmd.angle = mpc_applied_[0] * 180.0 / M_PI;
+    cmd.throttle_brake = 0.0;
     cmd_pub_->publish(cmd);
     publishPredictionDeleteAll();
     if (mpc_reference_->finalPath().empty()) publishPathDeleteAll();
     return;
   }
+  solve_failure_.reset();
   // Integrate the acceleration request across control ticks. Re-anchoring it to
   // measured speed every tick would leave only a tiny PID error and no acceleration.
   if (!mpc_speed_request_ready_) {
@@ -643,8 +703,8 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
   cmd.speed = speed_target;
   cmd.angle = result.input[0] * 180.0 / M_PI;
   cmd.throttle_brake = effort;
-  cmd_pub_->publish(cmd);
   mpc_applied_ = result.input; // applied steering and requested acceleration, not pedal opening
+  cmd_pub_->publish(cmd);
   RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
                        "MPC s=%.2f delta=%.2f deg ax=%.3f m/s2 target=%.2f m/s opening=%.3f horizon=%zu/%d",
                        reference.progress, cmd.angle, result.input[1], cmd.speed,
@@ -796,7 +856,6 @@ void ControllerNode::finishInspection()
 void ControllerNode::publishMissionComplete()
 {
   mission_complete_ = true;
-  enabled_ = false;
   resetControlPipeline();
 
   publishZeroCommand();

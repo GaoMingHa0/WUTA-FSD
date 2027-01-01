@@ -10,6 +10,7 @@ find_package(std_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(autoware_msgs REQUIRED)
 find_package(wuta_msgs REQUIRED)
+find_package(wuta_tools REQUIRED)
 find_package(Eigen3 REQUIRED)
 
 add_executable(controller_node
@@ -29,6 +30,7 @@ ament_target_dependencies(controller_node
   visualization_msgs
   autoware_msgs
   wuta_msgs
+  wuta_tools
 )
 
 target_link_libraries(controller_node

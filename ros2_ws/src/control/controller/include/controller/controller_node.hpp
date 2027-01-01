@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
+#include <wuta_tools/freshness.hpp>
 #include <chrono>
 #include <set>
 #include <string>
@@ -65,6 +66,8 @@ private:
   void onWaypoints(const autoware_msgs::msg::Lane::SharedPtr msg);
   void onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg);
   void onEmergency(const std_msgs::msg::Bool::SharedPtr msg);
+  void latchEmergency(const char * fault = nullptr);
+  bool checkDeadlines(const rclcpp::Time & t);
   void controlLoop();
   void runMpc(const rclcpp::Time & loop_time);
   void runInspection();
@@ -113,7 +116,10 @@ private:
   double mpc_path_timeout_{0.5};
   bool mpc_velocity_in_map_{false};
   double mpc_progress_{0.0};
-  rclcpp::Time last_waypoints_time_;
+  wuta_tools::Freshness path_time_, pose_time_, velocity_time_, mission_time_;
+  wuta_tools::Freshness driving_started_, solve_failure_;
+  bool mission_valid_{false};
+  rclcpp::Time last_check_{0, 0, RCL_ROS_TIME};
 
   // 各赛项独立调参
   MissionConfig accel_cfg_;
@@ -127,8 +133,6 @@ private:
   VehicleState vehicle_state_;
   std::vector<autoware_msgs::msg::Waypoint> waypoints_;
   bool pose_ready_{false};
-  const double pose_timeout_sec_{0.5};  // 固定定位超时保护，不作为调参入口
-  rclcpp::Time last_pose_time_;
   bool waypoints_ready_{false};
   bool enabled_{false};
   bool emergency_{false};
@@ -170,7 +174,6 @@ private:
   bool inspection_done_published_{false};
 
   bool speed_feedback_available_{false};
-  rclcpp::Time last_speed_feedback_time_;
   double pid_speed_kp_{1.0};
   double pid_speed_ki_{0.05};
   double pid_speed_kd_{0.1};
@@ -187,7 +190,8 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr vel_sub_;
   rclcpp::Subscription<autoware_msgs::msg::Lane>::SharedPtr waypoints_sub_;
   rclcpp::Subscription<wuta_msgs::msg::MissionState>::SharedPtr mission_sub_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_sub_, drive_sub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr emergency_pub_;
 
   rclcpp::Publisher<autoware_msgs::msg::Command>::SharedPtr cmd_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr mission_complete_pub_;

@@ -16,10 +16,12 @@ os.environ['ROS_DOMAIN_ID'] = '218'
 os.environ['ROS_LOCALHOST_ONLY'] = '1'
 
 import rclpy
+from ament_index_python.packages import get_package_prefix
 from rclpy.executors import SingleThreadedExecutor
 from autoware_msgs.msg import Command, Lane, Waypoint
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool
 from wuta_msgs.msg import MissionState
 
 
@@ -69,7 +71,7 @@ def main():
             probe.create_subscription(Command, '/control/command', commands.append, 20)
             probe.create_subscription(TwistStamped, '/chcnav/velocity', speeds.append, 20)
             process = subprocess.Popen([
-                str(ws / 'install/controller/lib/controller/controller_node'),
+                str(Path(get_package_prefix('controller')) / 'lib/controller/controller_node'),
                 '--ros-args', '--params-file',
                 str(ws / 'src/control/controller/config/controller.yaml')],
                 stdout=log, stderr=log)
@@ -86,6 +88,7 @@ def main():
                     lane.waypoints.append(wp)
                 lane_pub.publish(lane)
                 state = MissionState()
+                state.header.stamp = lane.header.stamp
                 state.state = MissionState.EXPLORE
                 state.mission_mode = MissionState.MISSION_TRACKDRIVE
                 mission.publish(state)

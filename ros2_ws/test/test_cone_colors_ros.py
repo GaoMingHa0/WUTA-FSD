@@ -19,7 +19,7 @@ from autoware_msgs.msg import Lane
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from rclpy.qos import QoSProfile, DurabilityPolicy
-from sensor_msgs.msg import CameraInfo, PointCloud2
+from sensor_msgs.msg import CameraInfo, PointCloud2, PointField
 from std_msgs.msg import Bool, String, UInt8, UInt32
 from visualization_msgs.msg import MarkerArray
 from tf2_ros import StaticTransformBroadcaster
@@ -54,9 +54,11 @@ def ros(tmp_path):
         def topic(self, name):
             return '/' + node.get_name() + '/' + name
 
-        def start(self, package, executable, params=None, remaps=None):
+        def start(self, package, executable, params=None, remaps=None, params_file=None):
             binary = Path(get_package_prefix(package)) / 'lib' / package / executable
             args = [str(binary), '--ros-args']
+            if params_file:
+                args += ['--params-file', str(params_file)]
             for key, value in (params or {}).items():
                 args += ['-p', key + ':=' + (str(value).lower() if isinstance(value, bool) else str(value))]
             for old, new in (remaps or {}).items():
@@ -138,6 +140,54 @@ def pose(ros):
     result.header.stamp = ros.stamp()
     result.pose.orientation.w = 1.
     return result
+
+
+def point_cloud(ros):
+    cloud = PointCloud2()
+    cloud.header.frame_id, cloud.header.stamp = ros.lidar_frame, ros.stamp()
+    cloud.width = cloud.height = 1
+    cloud.fields = [PointField(name=name, offset=i*4, datatype=PointField.FLOAT32, count=1)
+                    for i, name in enumerate('xyz')]
+    cloud.point_step = cloud.row_step = 12
+    cloud.data = [0, 0, 128, 63] + [0] * 8  # XYZ float32 (1, 0, 0), little-endian
+    return cloud
+
+
+class MissionInputs:
+    def __init__(self, ros, params=None, params_file=None):
+        self.ros = ros
+        ros.start('mission_manager', 'mission_manager_node', {
+            'check_lidar': True, 'check_imu': True, 'check_camera': False, **(params or {}),
+        }, {
+            '/mapping/cone_map': 'map', '/system/mission_state': 'mission',
+            '/system/lap_count': 'lap', '/system/mission_mode_cmd': 'mode',
+            '/system/start_command': 'start', '/system/localization_ready': 'localization_ready',
+            '/rslidar_points': 'cloud', '/chcnav/gnss_status': 'ins',
+            '/system/emergency': 'emergency',
+            '/system/devices_inspection': 'inspection', '/system/lidar_ready': 'old_ready',
+            '/system/mission_complete': 'complete', '/planning/global_centerline_ready': 'global_ready',
+        }, params_file=params_file)
+        self.cloud = ros.publisher(PointCloud2, 'cloud')
+        self.ins = ros.publisher(UInt8, 'ins')
+        self.loc = ros.publisher(Bool, 'localization_ready')
+        self.mode = ros.publisher(String, 'mode')
+        self.go = ros.publisher(Bool, 'start')
+        self.states = ros.received(MissionState, 'mission')
+        ros.wait(lambda: self.states and all(p.get_subscription_count() for p in (
+            self.cloud, self.ins, self.loc, self.mode, self.go)))
+
+    def send(self, gnss=4, ready=True, lidar=True):
+        if gnss is not None:
+            self.ins.publish(UInt8(data=gnss))
+        if ready is not None:
+            self.loc.publish(Bool(data=ready))
+        if lidar:
+            self.cloud.publish(point_cloud(self.ros))
+
+    def begin(self):
+        self.send()
+        self.mode.publish(String(data='trackdrive'))
+        self.go.publish(Bool(data=True))
 
 
 def test_message_ids_and_unknown_default():
@@ -265,6 +315,7 @@ def test_boundary_pairs_blue_left_and_yellow_right(ros):
     def send():
         poses.publish(pose(ros))
         mission = MissionState()
+        mission.header.stamp = ros.stamp()
         mission.mission_mode, mission.state = MissionState.MISSION_TRACKDRIVE, MissionState.EXPLORE
         missions.publish(mission)
         m = ConeMap()
@@ -340,6 +391,7 @@ def test_closed_blue_yellow_map_produces_counterclockwise_global_centerline(ros,
         p.pose.orientation.w = math.cos((math.pi/2 + rotation)/2)
         poses.publish(p)
         mission = MissionState()
+        mission.header.stamp = ros.stamp()
         mission.mission_mode, mission.state = MissionState.MISSION_TRACKDRIVE, MissionState.MAPPING_DONE
         missions.publish(mission)
         m = ConeMap()
@@ -360,92 +412,71 @@ def test_closed_blue_yellow_map_produces_counterclockwise_global_centerline(ros,
 
 @pytest.mark.parametrize('left_color,expected_quality', [('red', 'PASS'), ('yellow', 'FAIL')])
 def test_mission_consumes_cone_map_quality(ros, left_color, expected_quality):
-    ros.start('mission_manager', 'mission_manager_node', {'check_imu': False}, {
-        '/mapping/cone_map': 'map', '/system/mission_state': 'mission',
-        '/system/start_command': 'start', '/rslidar_points': 'cloud',
-        '/chcnav/gnss_status': 'ins', '/system/mission_mode_cmd': 'mode',
-        '/system/localization_ready': 'localization_ready'})
+    inputs = MissionInputs(ros)
     maps = ros.publisher(ConeMap, 'map')
-    start, loc_ready = [ros.publisher(Bool, name) for name in ('start', 'localization_ready')]
-    cloud = ros.publisher(PointCloud2, 'cloud')
-    ins = ros.publisher(UInt8, 'ins')
-    mode = ros.publisher(String, 'mode')
-    states = ros.received(MissionState, 'mission')
-    ros.wait(lambda: all(
-        p.get_subscription_count() for p in (maps, start, cloud, ins, loc_ready, mode)))
-
-    def begin():
-        measurement = UInt8()
-        measurement.data = 4
-        ins.publish(measurement)
-        cloud.publish(PointCloud2())
-        loc_ready.publish(Bool(data=True))
-        mode.publish(String(data='trackdrive'))
-        start.publish(Bool(data=True))
-
-    ros.wait(lambda: states and states[-1].state == MissionState.EXPLORE, begin)
+    states = inputs.states
+    ros.wait(lambda: maps.get_subscription_count() and states[-1].state == MissionState.EXPLORE,
+             inputs.begin)
     m = ConeMap()
     m.header.frame_id, m.header.stamp, m.is_closed = 'map', ros.stamp(), True
     m.quality_ok = expected_quality == 'PASS'
     getattr(m, left_color + '_cones').append(cone(3, 2, Cone.COLOR_RED if left_color == 'red' else Cone.COLOR_YELLOW))
     m.blue_cones.append(cone(3, -2, Cone.COLOR_BLUE))
-    ros.wait(lambda: states and states[-1].state == MissionState.MAPPING_DONE, lambda: maps.publish(m))
+
+    def send():
+        inputs.send()
+        maps.publish(m)
+
+    ros.wait(lambda: states and states[-1].state == MissionState.MAPPING_DONE, send)
     assert 'quality=' + expected_quality in ros.output()
 
 
 @pytest.mark.parametrize('check_lidar', [True, False])
 def test_mission_lidar_heartbeat_ready_and_timeout(ros, check_lidar):
-    ros.start('mission_manager', 'mission_manager_node', {
-        'check_lidar': check_lidar, 'check_imu': False, 'check_camera': False,
+    inputs = MissionInputs(ros, {
+        'check_lidar': check_lidar, 'check_imu': False,
         'sensor_timeout_sec': .35, 'selfcheck_interval_sec': .1,
         'selfcheck_grace_sec': 3.0,
-    }, {
-        '/rslidar_points': 'cloud', '/system/mission_state': 'mission',
-        '/system/localization_ready': 'localization_ready',
-        '/system/mission_mode_cmd': 'mode', '/system/start_command': 'start',
-        '/system/emergency': 'emergency', '/system/lidar_ready': 'old_ready',
     })
-    cloud = ros.publisher(PointCloud2, 'cloud')
-    loc = ros.publisher(Bool, 'localization_ready')
-    mode = ros.publisher(String, 'mode')
-    go = ros.publisher(Bool, 'start')
     old = ros.publisher(Bool, 'old_ready')
-    states = ros.received(MissionState, 'mission')
-    ros.wait(lambda: states and all(p.get_subscription_count() for p in (cloud, loc, mode, go)))
+    states = inputs.states
+
+    def no_lidar():
+        inputs.send(lidar=False)
+
     assert old.get_subscription_count() == 0
-    loc.publish(Bool(data=True))
+    no_lidar()
     old.publish(Bool(data=True))
     ros.spin(.15)
     assert states[-1].state == MissionState.IDLE
     assert 'lidar_ready=0' in states[-1].description
-    cloud.publish(PointCloud2())
-    ros.wait(lambda: states[-1].state == MissionState.READY)
+    inputs.send()
+    ros.wait(lambda: states[-1].state == MissionState.READY, no_lidar)
     assert 'lidar_ready=1' in states[-1].description
-    ros.wait(lambda: 'lidar_ready=0' in states[-1].description)
+    ros.wait(lambda: 'lidar_ready=0' in states[-1].description, no_lidar)
     if check_lidar:
-        ros.wait(lambda: states[-1].state == MissionState.EMERGENCY)
-        cloud.publish(PointCloud2())
+        ros.wait(lambda: states[-1].state == MissionState.EMERGENCY, no_lidar)
+        inputs.send()
         ros.spin(.15)
         assert states[-1].state == MissionState.EMERGENCY
         assert 'lidar_ready=0' in states[-1].description
     else:
         # Disabling fault checks must not let an old READY bypass freshness at GO.
-        mode.publish(String(data='acceleration'))
-        ros.wait(lambda: 'mode_selected=1' in states[-1].description)
-        go.publish(Bool(data=True))
-        ros.wait(lambda: 'go_count=1' in states[-1].description)
+        inputs.mode.publish(String(data='acceleration'))
+        ros.wait(lambda: 'mode_selected=1' in states[-1].description, no_lidar)
+        inputs.go.publish(Bool(data=True))
+        ros.wait(lambda: 'go_count=1' in states[-1].description, no_lidar)
         assert states[-1].state == MissionState.READY
-        cloud.publish(PointCloud2())
-        ros.wait(lambda: states[-1].state == MissionState.EXPLORE)
+        ros.wait(lambda: states[-1].state == MissionState.EXPLORE, inputs.send)
 
 
-@pytest.mark.parametrize('rotation_deg', [0, -173, 90, 180, -90])
-def test_localization_manager_trackdrive_lap_count(ros, rotation_deg):
+def localization_inputs(ros, timeout=.5, **params):
     ros.start('localization_manager', 'localization_manager_node', {
         'lap_arm_distance': 2.0, 'lap_min_distance': 5.0,
         'lap_min_duration_sec': 0.0, 'lap_line_half_width': 1.0,
-        'localization_timeout_sec': 10.0,
+        'localization_timeout_sec': timeout, **params,
     }, {
+        '/chcnav/odometry': 'ins_odom', '/ndt/pose': 'ndt', '/clock': 'clock',
         '/system/mission_state': 'mission', '/system/lap_count': 'lap',
         '/odometry/filtered': 'odom', '/localization/pose': 'pose',
         '/system/localization_ready': 'ready',
@@ -455,25 +486,42 @@ def test_localization_manager_trackdrive_lap_count(ros, rotation_deg):
     })
     missions = ros.publisher(MissionState, 'mission')
     odoms = ros.publisher(Odometry, 'odom')
-    laps = ros.received(UInt32, 'lap')
-    ros.wait(lambda: all(p.get_subscription_count() for p in (missions, odoms)))
+    ins = ros.publisher(Odometry, 'ins_odom')
+    ros.wait(lambda: all(p.get_subscription_count() for p in (missions, odoms, ins)))
+    return missions, odoms, ins
 
+
+def odometry(ros):
+    odom = Odometry()
+    odom.header.frame_id, odom.header.stamp = 'odom', ros.stamp()
+    odom.child_frame_id = 'base_link'
+    odom.pose.pose.orientation.w = 1.
+    return odom
+
+
+@pytest.mark.parametrize('rotation_deg', [0, -173, 90, 180, -90])
+def test_localization_manager_trackdrive_lap_count(ros, rotation_deg):
+    laps = ros.received(UInt32, 'lap')
+    missions, odoms, ins = localization_inputs(ros, timeout=10.)
     explore = MissionState()
     explore.mission_mode, explore.state = MissionState.MISSION_TRACKDRIVE, MissionState.EXPLORE
     for _ in range(5):
+        explore.header.stamp = ros.stamp()
         missions.publish(explore)
+        ins.publish(odometry(ros))
         ros.spin(.05)
     assert not laps or laps[-1].data == 0
 
     yaw = math.radians(rotation_deg)
     def move(x, y, heading=0.0):
-        odom = Odometry()
-        odom.header = pose(ros).header
+        odom = odometry(ros)
         odom.pose.pose.position.x = 3 + math.cos(yaw)*x - math.sin(yaw)*y
         odom.pose.pose.position.y = -4 + math.sin(yaw)*x + math.cos(yaw)*y
         odom.pose.pose.orientation.z = math.sin((yaw+heading)/2)
         odom.pose.pose.orientation.w = math.cos((yaw+heading)/2)
+        explore.header.stamp = ros.stamp()
         missions.publish(explore)
+        ins.publish(odom)
         odoms.publish(odom)
         ros.spin(.08)
 
@@ -491,36 +539,17 @@ def test_localization_manager_trackdrive_lap_count(ros, rotation_deg):
 
 
 def test_mission_finishes_on_formal_lap_count(ros):
-    ros.start('mission_manager', 'mission_manager_node', {
-        'check_imu': False, 'trackdrive_finish_laps': 1,
-    }, {
-        '/system/mission_state': 'mission', '/system/lap_count': 'lap',
-        '/system/mission_mode_cmd': 'mode', '/system/start_command': 'start',
-        '/rslidar_points': 'cloud', '/chcnav/gnss_status': 'ins',
-        '/system/localization_ready': 'localization_ready',
-    })
-    start, ready = [ros.publisher(Bool, name) for name in ('start', 'localization_ready')]
-    cloud = ros.publisher(PointCloud2, 'cloud')
-    ins = ros.publisher(UInt8, 'ins')
-    mode = ros.publisher(String, 'mode')
+    inputs = MissionInputs(ros, {'trackdrive_finish_laps': 1})
     laps = ros.publisher(UInt32, 'lap', latched=True)
-    states = ros.received(MissionState, 'mission')
-    ros.wait(lambda: all(
-        p.get_subscription_count() for p in (start, ready, cloud, ins, mode, laps)))
+    states = inputs.states
+    ros.wait(lambda: laps.get_subscription_count() and states[-1].state == MissionState.EXPLORE,
+             inputs.begin)
 
-    def begin():
-        measurement = UInt8()
-        measurement.data = 4
-        ins.publish(measurement)
-        cloud.publish(PointCloud2())
-        ready.publish(Bool(data=True))
-        mode.publish(String(data='trackdrive'))
-        start.publish(Bool(data=True))
+    def send():
+        inputs.send()
+        laps.publish(UInt32(data=1))
 
-    ros.wait(lambda: states and states[-1].state == MissionState.EXPLORE, begin)
-    ros.wait(
-        lambda: states and states[-1].state == MissionState.FINISH,
-        lambda: laps.publish(UInt32(data=1)))
+    ros.wait(lambda: states and states[-1].state == MissionState.FINISH, send)
 
 
 @pytest.mark.parametrize('left_color,expected_quality', [('red', True), ('yellow', False)])

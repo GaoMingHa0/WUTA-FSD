@@ -9,6 +9,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(wuta_msgs REQUIRED)
+find_package(wuta_tools REQUIRED)
 find_package(autoware_msgs REQUIRED)
 
 # HRT-D pathplanning algorithm library (pure C++, no ROS)
@@ -32,6 +33,7 @@ ament_target_dependencies(boundary_detector_node
   std_msgs
   visualization_msgs
   wuta_msgs
+  wuta_tools
   autoware_msgs
 )
 

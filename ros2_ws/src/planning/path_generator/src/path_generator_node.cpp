@@ -236,25 +236,24 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
 
 void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
-  const auto & position = msg->pose.position;
-  const auto & orientation = msg->pose.orientation;
-  if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
-      !std::isfinite(position.z) || !std::isfinite(orientation.x) ||
-      !std::isfinite(orientation.y) || !std::isfinite(orientation.z) ||
-      !std::isfinite(orientation.w))
-  {
-    RCLCPP_ERROR_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "Ignoring non-finite localization pose.");
-    return;
+  const auto t = now();
+  const auto & p = msg->pose.position;
+  const auto & q = msg->pose.orientation;
+  const auto & stamp = msg->header.stamp;
+  const bool continuous = referenceReady();
+  pose_ready_ = msg->header.frame_id == "map" && std::isfinite(p.x) &&
+    std::isfinite(p.y) && std::isfinite(p.z) &&
+    std::abs(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w - 1.0) < 0.01 &&
+    stamp.sec >= 0 && stamp.nanosec < 1000000000u && pose_time_.accept(rclcpp::Time(stamp), t);
+  if (!continuous || !pose_ready_) {
+    global_progress_ready_ = false;
+    cached_global_horizon_ready_ = false;
+    trackdrive_launch_pose_ready_ = false;
   }
-
-  if (system_state_ == State::FINISH) return;
+  if (!pose_ready_ || system_state_ == State::FINISH) return;
 
   current_pose_ = *msg;
-  pose_ready_ = true;
-  last_pose_received_at_ = now();
-  updateTrackdriveLaunchDistance(*msg);
+  if (referenceReady()) updateTrackdriveLaunchDistance(*msg);
 
   geometry_msgs::msg::Point pt;
   pt.x = msg->pose.position.x;
@@ -319,17 +318,10 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
     }
   }
 
-  if (global_centerline_ready_ && global_trackdrive_lane_ready_ &&
-      trackdriveStateActive())
-  {
-    const auto current_time = now();
-    if (last_global_publish_at_.nanoseconds() == 0 ||
-        (current_time - last_global_publish_at_).seconds() >=
-          std::max(0.02, trackdrive_global_publish_period_sec_))
-    {
-      publishGlobalTrackdriveHorizon();
-      last_global_publish_at_ = current_time;
-    }
+  if (global_trackdrive_lane_ready_ && referenceReady() &&
+      !global_publish_time_.alive(std::max(0.02, trackdrive_global_publish_period_sec_))) {
+    publishGlobalTrackdriveHorizon();
+    global_publish_time_.touch();
   }
 }
 
@@ -354,6 +346,8 @@ void PathGeneratorNode::onLocalizationReady(
   const std_msgs::msg::Bool::SharedPtr msg)
 {
   localization_ready_ = msg->data;
+  if (localization_ready_) ready_time_.touch();
+  else pose_ready_ = false;
 }
 
 void PathGeneratorNode::onLocalizationConfidence(
@@ -371,6 +365,10 @@ void PathGeneratorNode::onLapCount(
 
 void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
 {
+  const auto & stamp = msg->header.stamp;
+  mission_valid_ = stamp.sec >= 0 && stamp.nanosec < 1000000000u &&
+    mission_time_.accept(rclcpp::Time(stamp), now());
+  if (!mission_valid_) return;
   const bool was_active = trackdriveStateActive();
   const bool entering_idle = msg->state == State::IDLE && system_state_ != State::IDLE;
   const bool mission_changed = msg->mission_mode != mission_mode_;
@@ -389,13 +387,13 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     skidpad_path_ready_ = false;
     acceleration_path_ready_ = false;
     ebs_path_ready_ = false;
-    last_trackdrive_lane_ready_ = false;
+    global_publish_time_.reset();
     global_trackdrive_lane_ready_ = false;
     global_progress_ready_ = false;
     cached_global_horizon_ready_ = false;
   }
 
-  if (!trackdriveStateActive()) return;
+  if (!referenceReady()) return;
 
   if (mission_mode_ == State::MISSION_SKIDPAD) {
     if (!skidpad_path_ready_) {
@@ -422,11 +420,7 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
       Anchor reference;
       if (!resolvePathReference(acceleration_anchor_frame_, reference)) return;
       if (acceleration_use_cone_direction_) {
-        const double age = acceleration_direction_.waypoints.size() == 2 ?
-          (now() - acceleration_direction_received_at_).seconds() : -1.0;
-        const double source_age = acceleration_direction_.waypoints.size() == 2 ?
-          (now() - rclcpp::Time(acceleration_direction_.header.stamp)).seconds() : -1.0;
-        if (age < 0.0 || age > 1.0 || source_age < -0.1 || source_age > 1.0) {
+        if (acceleration_direction_.waypoints.size() != 2 || !direction_time_.fresh(now(), 1.0)) {
           RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
             "Acceleration: waiting for stable bilateral cone direction; no heading-only fallback.");
           return;
@@ -481,11 +475,19 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
     if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y) ||
       std::hypot(b.x-a.x, b.y-a.y) < 1.0) return;
     acceleration_direction_ = *msg;
-    acceleration_direction_received_at_ = now();
+    const auto & stamp = msg->header.stamp;
+    if (stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
+        !direction_time_.accept(rclcpp::Time(stamp), now(), 1.0)) {
+      acceleration_direction_.waypoints.clear();
+    }
     return;
   }
   if (mission_mode_ != State::MISSION_TRACKDRIVE) return;
-  if (!trackdriveStateActive()) return;
+  if (!trackdriveStateActive() || msg->header.frame_id != "map" || msg->waypoints.size() < 2) return;
+  for (const auto & waypoint : msg->waypoints) {
+    const auto & p = waypoint.pose.pose.position;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return;
+  }
 
   const bool short_centerline = msg->waypoints.size() <=
     static_cast<std::size_t>(std::max(2, trackdrive_short_centerline_points_));
@@ -500,12 +502,15 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
     }
     global_trackdrive_lane_ = *msg;
     global_trackdrive_lane_ready_ = msg->waypoints.size() >= 3;
-    if (global_trackdrive_lane_ready_ && pose_ready_) {
+    if (global_trackdrive_lane_ready_ && referenceReady()) {
       publishGlobalTrackdriveHorizon();
     }
     return;
   }
 
+  const auto & stamp = msg->header.stamp;
+  if (!referenceReady() || stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
+      !local_line_time_.accept(rclcpp::Time(stamp), now())) return;
   publishTrackdriveLane(*msg, short_centerline);
 }
 
@@ -566,24 +571,10 @@ void PathGeneratorNode::publishTrackdriveLane(
   }
 
   if (!trackdriveLaneHasForwardTarget(lane)) {
-    if (last_trackdrive_lane_ready_ &&
-        trackdriveLaneHasForwardTarget(last_trackdrive_lane_))
-    {
-      auto cached_lane = last_trackdrive_lane_;
-      cached_lane.header.stamp = now();
-      waypoints_pub_->publish(cached_lane);
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-        "Rejected reverse/no-forward Trackdrive lane (%zu waypoints); holding last valid lane",
-        lane.waypoints.size());
-    } else {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-        "Rejected reverse/no-forward Trackdrive lane (%zu waypoints); no valid cached lane",
-        lane.waypoints.size());
-    }
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+      "Rejected reverse/no-forward Trackdrive lane (%zu waypoints)", lane.waypoints.size());
     return;
   }
-  last_trackdrive_lane_ = lane;
-  last_trackdrive_lane_ready_ = true;
   waypoints_pub_->publish(lane);
 }
 
@@ -710,6 +701,13 @@ void PathGeneratorNode::publishGlobalTrackdriveHorizon()
   publishTrackdriveLane(cached_global_horizon_, false);
 }
 
+bool PathGeneratorNode::referenceReady() const
+{
+  const auto t = now();
+  return trackdriveStateActive() && mission_valid_ && mission_time_.fresh(t) &&
+    pose_ready_ && pose_time_.fresh(t) && localization_ready_ && ready_time_.alive();
+}
+
 bool PathGeneratorNode::trackdriveStateActive() const
 {
   return system_state_ == State::EXPLORE ||
@@ -745,13 +743,7 @@ double PathGeneratorNode::activeTrackdriveLateralAccelLimit() const
 
 double PathGeneratorNode::currentTrackdriveConfidence() const
 {
-  if (!pose_ready_ || !localization_ready_ ||
-      last_pose_received_at_.nanoseconds() == 0)
-  {
-    return 0.0;
-  }
-  const double pose_age = (now() - last_pose_received_at_).seconds();
-  if (pose_age > std::max(0.05, trackdrive_confidence_timeout_sec_)) {
+  if (!referenceReady() || !pose_time_.fresh(now(), std::max(0.05, trackdrive_confidence_timeout_sec_))) {
     return 0.0;
   }
   return std::min(
@@ -954,8 +946,8 @@ void PathGeneratorNode::applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & l
 bool PathGeneratorNode::trackdriveLaneHasForwardTarget(
   const autoware_msgs::msg::Lane & lane) const
 {
-  if (!pose_ready_ || lane.waypoints.empty()) {
-    return true;
+  if (!referenceReady() || lane.waypoints.empty()) {
+    return false;
   }
 
   const double yaw = yawFromPose(current_pose_);
@@ -1135,9 +1127,7 @@ bool PathGeneratorNode::resolvePathReference(const std::string & frame, Anchor &
   if (frame == "map") return true;
   const auto & q = current_pose_.pose.orientation;
   const double norm2 = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
-  const double age = pose_ready_ ? (now() - last_pose_received_at_).seconds() : -1.0;
-  if (!pose_ready_ || !localization_ready_ || current_pose_.header.frame_id != "map" ||
-    age < 0.0 || age > 0.5 || !std::isfinite(norm2) || norm2 < 1e-12) {
+  if (!referenceReady()) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
       "Waiting for fresh valid map localization before anchoring %s path.",
       missionName().c_str());

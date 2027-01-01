@@ -9,6 +9,7 @@
 #include <autoware_msgs/msg/command.hpp>
 #include <wuta_msgs/msg/devices_inspection.hpp>
 #include <wuta_msgs/msg/mission_state.hpp>
+#include <wuta_tools/freshness.hpp>
 
 #include "can_interface/can_frame.hpp"
 #include "can_interface/can_socket.hpp"
@@ -28,6 +29,9 @@ private:
   void onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg);
   void onDevicesInspection(const wuta_msgs::msg::DevicesInspection::SharedPtr msg);
   void onControlCommand(const autoware_msgs::msg::Command::SharedPtr msg);
+  void clearCommand();
+  bool checkSafety();
+  void latchEmergency(const char * reason, bool report);
   void pollReceiver();
 
   void sendControlFrame();
@@ -84,6 +88,13 @@ private:
   bool can_online_{false};       // Signal3：设备自检通过
   bool can_finished_{false};     // Signal4：任务 FINISH
   bool tx_armed_{false};
+  bool emergency_{false};
+  bool driving_{false};
+  bool inspecting_{false};
+  bool mission_valid_{false};
+  wuta_tools::Freshness mission_time_;
+  wuta_tools::Freshness command_time_;
+  wuta_tools::Freshness driving_since_;
   bool receive_only_{false};
   bool brake_bench_mode_{false};
   bool bench_mission_active_{false};
@@ -127,6 +138,7 @@ private:
 
   CanSocket can_;
 
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr emergency_sub_;
   rclcpp::Subscription<wuta_msgs::msg::MissionState>::SharedPtr mission_state_sub_;
   rclcpp::Subscription<wuta_msgs::msg::DevicesInspection>::SharedPtr devices_inspection_sub_;
   rclcpp::Subscription<autoware_msgs::msg::Command>::SharedPtr control_command_sub_;

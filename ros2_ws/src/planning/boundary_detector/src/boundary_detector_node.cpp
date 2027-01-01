@@ -153,27 +153,36 @@ BoundaryDetectorNode::BoundaryDetectorNode(const rclcpp::NodeOptions & options)
 
 void BoundaryDetectorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
-  last_pose_received_at_ = now();
+  const auto & p = msg->pose.position;
+  const auto & q = msg->pose.orientation;
+  const auto & stamp = msg->header.stamp;
+  pose_ready_ = msg->header.frame_id == "map" && std::isfinite(p.x) &&
+    std::isfinite(p.y) && std::isfinite(p.z) &&
+    std::abs(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w - 1.0) < 0.01 &&
+    stamp.sec >= 0 && stamp.nanosec < 1000000000u && pose_time_.accept(rclcpp::Time(stamp), now());
+  if (!pose_ready_) return;
   current_pose_ = *msg;
-  pose_ready_ = true;
 }
 
 void BoundaryDetectorNode::onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg)
 {
+  const auto & stamp = msg->header.stamp;
+  mission_valid_ = stamp.sec >= 0 && stamp.nanosec < 1000000000u &&
+    mission_time_.accept(rclcpp::Time(stamp), now());
+  if (!mission_valid_) return;
   if (mission_mode_ != msg->mission_mode ||
     (msg->state == wuta_msgs::msg::MissionState::IDLE && system_state_ != msg->state)) {
     acceleration_reference_ready_ = false;
     acceleration_frozen_ = false;
     acceleration_streak_ = 0;
-    acceleration_last_stamp_ = 0;
+    acceleration_time_.reset();
     acceleration_fit_ = {};
   }
   mission_mode_ = msg->mission_mode;
   system_state_ = msg->state;
   using State = wuta_msgs::msg::MissionState;
-  const double fit_age = (now().nanoseconds() - acceleration_last_stamp_) * 1e-9;
   if (mission_mode_ == State::MISSION_ACCELERATION && acceleration_fit_.valid &&
-    fit_age >= 0.0 && fit_age <= 1.0 &&
+    pose_ready_ && pose_time_.fresh(now()) && acceleration_time_.fresh(now(), 1.0) &&
     acceleration_streak_ >= acceleration_stable_frames_ &&
     (system_state_ == State::EXPLORE || system_state_ == State::MAPPING_DONE ||
     system_state_ == State::RACE)) {
@@ -194,23 +203,17 @@ void BoundaryDetectorNode::processAccelerationMap(const wuta_msgs::msg::ConeMap 
       centerline_pub_->publish(lane); // Explicitly invalidate any pre-GO cached direction.
       publishVisualization(lane);
     };
-  const double map_age = (now() - rclcpp::Time(map.header.stamp)).seconds();
-  if (map.header.frame_id != "map" || map_age < -0.1 || map_age > 1.0) {
+  const auto t = now();
+  const auto & stamp = map.header.stamp;
+  if (!acceleration_frozen_ && !acceleration_time_.fresh(t, 1.0)) acceleration_streak_ = 0;
+  if (map.header.frame_id != "map" || stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
+      !acceleration_time_.accept(rclcpp::Time(stamp), t, 1.0)) {
     reject();
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-      "Acceleration: waiting for fresh map-frame cone map (age=%.2f s).", map_age);
     return;
   }
   if (!acceleration_reference_ready_) {
-    const auto & p = current_pose_.pose.position;
     const auto & q = current_pose_.pose.orientation;
     const double norm2 = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
-    const double age = (now() - last_pose_received_at_).seconds();
-    if (current_pose_.header.frame_id != "map" || age < 0 || age > 0.5 ||
-      !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(norm2) || norm2 < 1e-12) {
-      reject();
-      return;
-    }
     acceleration_reference_ = current_pose_;
     auto & rotation = acceleration_reference_.pose.orientation;
     const double norm = std::sqrt(norm2);
@@ -220,9 +223,6 @@ void BoundaryDetectorNode::processAccelerationMap(const wuta_msgs::msg::ConeMap 
   const auto & origin = acceleration_reference_.pose.position;
   const double heading = yawFromPose(acceleration_reference_);
   if (!acceleration_frozen_) {
-    const auto stamp = rclcpp::Time(map.header.stamp).nanoseconds();
-    if (stamp <= acceleration_last_stamp_) return; // Count distinct, ordered map updates only.
-    acceleration_last_stamp_ = stamp;
     const auto collect = [&](const auto & cones) {
         std::vector<LinePoint> candidates, points;
         for (const auto & cone : cones) {
@@ -292,7 +292,8 @@ void BoundaryDetectorNode::processAccelerationMap(const wuta_msgs::msg::ConeMap 
 
 void BoundaryDetectorNode::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr msg)
 {
-  if (!pose_ready_) return;
+  const auto t = now();
+  if (!pose_ready_ || !pose_time_.fresh(t) || !mission_valid_ || !mission_time_.fresh(t)) return;
 
   if (mission_mode_ == wuta_msgs::msg::MissionState::MISSION_ACCELERATION) {
     processAccelerationMap(*msg);
@@ -333,6 +334,9 @@ void BoundaryDetectorNode::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr ms
     return;
   }
 
+  const auto & stamp = msg->header.stamp;
+  if (msg->header.frame_id != "map" || stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
+      !local_map_time_.accept(rclcpp::Time(stamp), t)) return;
   auto lane = computePairedCenterline(*msg);
   bool using_pair_lane = lane.waypoints.size() >= 3;
   if (using_pair_lane) {
@@ -388,8 +392,7 @@ void BoundaryDetectorNode::onConeMap(const wuta_msgs::msg::ConeMap::SharedPtr ms
     last_midps_.clear();
   }
 
-  lane.header.stamp    = now();
-  lane.header.frame_id = "map";
+  lane.header = msg->header;
   centerline_pub_->publish(lane);
   const double local_confidence = std::clamp(
     static_cast<double>(lane.waypoints.size()) / 6.0, 0.0, 1.0);

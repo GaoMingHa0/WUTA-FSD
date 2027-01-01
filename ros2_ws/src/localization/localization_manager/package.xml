@@ -11,6 +11,7 @@
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
   <depend>wuta_msgs</depend>
+  <depend>wuta_tools</depend>
   <exec_depend>kiss_icp</exec_depend>
   <exec_depend>robot_localization</exec_depend>
   <export>

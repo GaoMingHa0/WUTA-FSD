@@ -9,6 +9,7 @@ find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(wuta_msgs REQUIRED)
+find_package(wuta_tools REQUIRED)
 
 add_executable(localization_manager_node
   src/localization_manager.cpp
@@ -24,6 +25,7 @@ ament_target_dependencies(localization_manager_node
   geometry_msgs
   std_msgs
   wuta_msgs
+  wuta_tools
 )
 
 install(TARGETS localization_manager_node

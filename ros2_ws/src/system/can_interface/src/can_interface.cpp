@@ -7,6 +7,16 @@ namespace can_interface
 
 namespace
 {
+using State = wuta_msgs::msg::MissionState;
+
+bool acceptStamp(wuta_tools::Freshness & input, const std_msgs::msg::Header & header,
+  const rclcpp::Time & now)
+{
+  const auto & stamp = header.stamp;
+  return stamp.sec >= 0 && stamp.nanosec < 1000000000U &&
+    input.accept(rclcpp::Time(stamp, now.get_clock_type()), now);
+}
+
 constexpr double kLongitudinalCenter = 32767.0;
 constexpr double kLongitudinalBrakeSpan = kLongitudinalCenter;            // 32767 → 0
 constexpr double kLongitudinalDriveSpan = 65535.0 - kLongitudinalCenter;  // 32767 → 65535
@@ -158,7 +168,9 @@ CANInterfaceNode::CANInterfaceNode(const rclcpp::NodeOptions & options)
     heartbeat_timer_ = create_wall_timer(
       std::chrono::milliseconds(static_cast<int64_t>(
         std::max(0.001, heartbeat_period_sec_) * 1000.0)),
-      std::bind(&CANInterfaceNode::sendHeartbeatFrame, this));
+      [this]() {
+        if (emergency_ || checkSafety()) sendHeartbeatFrame();
+      });
   }
 
   receive_timer_ = create_wall_timer(
@@ -171,6 +183,14 @@ CANInterfaceNode::CANInterfaceNode(const rclcpp::NodeOptions & options)
     "/system/start_command", 10);
   emergency_pub_ = create_publisher<std_msgs::msg::Bool>(
     "/system/emergency", rclcpp::QoS(1).reliable().transient_local());
+
+  if (!receive_only_ && !brake_bench_mode_) {
+    emergency_sub_ = create_subscription<std_msgs::msg::Bool>(
+      "/system/emergency", rclcpp::QoS(1).reliable().transient_local(),
+      [this](const std_msgs::msg::Bool::SharedPtr msg) {
+        if (msg->data) latchEmergency("/system/emergency", false);
+      });
+  }
 
   if (mode_repeat_period_sec_ > 0.0) {
     mode_repeat_timer_ = create_wall_timer(
@@ -201,20 +221,92 @@ CANInterfaceNode::CANInterfaceNode(const rclcpp::NodeOptions & options)
     static_cast<unsigned>(heartbeat_frame_id_), heartbeat_period_sec_ * 1000.0);
 }
 
+void CANInterfaceNode::clearCommand()
+{
+  throttle_brake_ = 0.0;
+  cmd_angle_ = 0.0;
+}
+
+void CANInterfaceNode::latchEmergency(const char * reason, bool report)
+{
+  if (emergency_) return;
+  emergency_ = true;
+  can_online_ = false;
+  can_finished_ = false;
+  clearCommand();
+  sendHeartbeatFrame();
+  if (tx_armed_ && !can_.send(packControlFrame(0.0, 0.0, false, false))) {
+    RCLCPP_ERROR(get_logger(), "Failed to send final neutral control frame.");
+  }
+  if (report) publishEmergency(true);
+  RCLCPP_ERROR(get_logger(), "CAN emergency latched: %s", reason);
+}
+
+bool CANInterfaceNode::checkSafety()
+{
+  if (receive_only_ || emergency_) return false;
+  if (brake_bench_mode_) return true;
+  const auto t = now();
+  const bool mission_fresh = mission_time_.fresh(t);
+  const bool command_fresh = command_time_.fresh(t);
+  if (driving_) {
+    // 只为尚未出现的输入留首帧宽限；迟到回调不能覆盖已到期的基线。
+    if (!mission_fresh) {
+      latchEmergency("mission state timeout", true);
+    } else if (!(command_time_.seen() ? command_fresh : driving_since_.alive())) {
+      latchEmergency("control command timeout", true);
+    }
+    if (emergency_) return false;
+  }
+  if (!mission_fresh || !mission_valid_ || !command_fresh || !can_online_ ||
+    last_vcu_mission_mode_ == 1 ||
+    (!driving_ && !inspecting_ && !can_finished_)) {
+    clearCommand();
+  } else if (!inspecting_ && !driving_) {
+    throttle_brake_ = std::min(0.0, throttle_brake_);
+  }
+  return true;
+}
+
 void CANInterfaceNode::onMissionState(const wuta_msgs::msg::MissionState::SharedPtr msg)
 {
-  bench_mission_active_ = msg->brake_bench_mode &&
-    msg->mission_mode == wuta_msgs::msg::MissionState::MISSION_ACCELERATION &&
-    msg->state == wuta_msgs::msg::MissionState::EXPLORE;
-  bench_mission_at_ = std::chrono::steady_clock::now();
-  can_finished_ = (msg->state == wuta_msgs::msg::MissionState::FINISH);
+  if (receive_only_ || emergency_) return;
+  if (brake_bench_mode_) {
+    bench_mission_active_ = msg->brake_bench_mode &&
+      msg->mission_mode == State::MISSION_ACCELERATION && msg->state == State::EXPLORE;
+    bench_mission_at_ = std::chrono::steady_clock::now();
+    can_finished_ = msg->state == State::FINISH;
+  } else {
+    if (msg->state == State::EMERGENCY) {
+      latchEmergency("EMERGENCY state", false);
+      return;
+    }
+    if (!checkSafety()) return;
+    mission_valid_ = !msg->brake_bench_mode && msg->state <= State::FINISH &&
+      msg->mission_mode <= State::MISSION_EBS_TEST && acceptStamp(mission_time_, msg->header, now());
+    if (mission_valid_) {
+      const bool driving = msg->state == State::EXPLORE || msg->state == State::MAPPING_DONE ||
+        msg->state == State::RACE;
+      const bool inspecting = msg->state == State::INSPECTION &&
+        msg->mission_mode == State::MISSION_INSPECTION;
+      if (driving && !driving_) driving_since_.touch();
+      if (driving != driving_ || inspecting != inspecting_) clearCommand();
+      driving_ = driving;
+      inspecting_ = inspecting;
+      can_finished_ = msg->state == State::FINISH;
+    }
+  }
   sendControlFrame();
 }
 
 void CANInterfaceNode::onDevicesInspection(
   const wuta_msgs::msg::DevicesInspection::SharedPtr msg)
 {
-  if (receive_only_) return;
+  if (!checkSafety()) return;
+  if (!brake_bench_mode_ && !msg->ok) {
+    latchEmergency("devices inspection failed", true);
+    return;
+  }
   can_online_ = msg->ok;
   if (!tx_armed_) {
     tx_armed_ = true;
@@ -234,8 +326,17 @@ void CANInterfaceNode::onDevicesInspection(
 
 void CANInterfaceNode::onControlCommand(const autoware_msgs::msg::Command::SharedPtr msg)
 {
-  bench_command_seen_ = true;
-  bench_command_at_ = std::chrono::steady_clock::now();
+  if (!checkSafety()) return;
+  if (brake_bench_mode_) {
+    bench_command_seen_ = true;
+    bench_command_at_ = std::chrono::steady_clock::now();
+  } else if (!std::isfinite(msg->speed) || !std::isfinite(msg->angle) ||
+    !std::isfinite(msg->throttle_brake) || std::abs(msg->throttle_brake) > 1.0 ||
+    !acceptStamp(command_time_, msg->header, now())) {
+    clearCommand();
+    sendControlFrame();
+    return;
+  }
   throttle_brake_ = msg->throttle_brake;  // 纵向开度 [-1,1]，Signal1 数据源
   cmd_angle_ = msg->angle;                // 转向角（deg），Signal2 数据源
   sendControlFrame();
@@ -243,6 +344,7 @@ void CANInterfaceNode::onControlCommand(const autoware_msgs::msg::Command::Share
 
 void CANInterfaceNode::pollReceiver()
 {
+  checkSafety();
   CanFrame frame;
   while (can_.receive(frame)) {
     if (frame.can_id == static_cast<uint32_t>(vcu_frame_id_)) {
@@ -263,8 +365,7 @@ void CANInterfaceNode::pollReceiver()
 
 void CANInterfaceNode::sendControlFrame()
 {
-  if (receive_only_) return;
-  if (!tx_armed_) return;
+  if (!checkSafety() || !tx_armed_) return;
   if (brake_bench_mode_) {
     const auto t = std::chrono::steady_clock::now();
     if (!bench_target_seen_ || bench_target_ == 0 ||
@@ -355,6 +456,10 @@ void CANInterfaceNode::applyMissionMode(uint8_t vcu_mission_mode)
       RCLCPP_INFO(get_logger(), "VCU mission mode %u -> mission mode '%s'.",
         vcu_mission_mode, mode.c_str());
     } else if (vcu_mission_mode == 1) {
+      if (!receive_only_ && !brake_bench_mode_) {
+        clearCommand();
+        sendControlFrame();
+      }
       RCLCPP_INFO(get_logger(), "Driving by human,FSD is ignored.");
     } else {
       RCLCPP_WARN(get_logger(), "Unknown VCU mission mode %u.", vcu_mission_mode);
@@ -446,6 +551,7 @@ void CANInterfaceNode::parseResFrame(const CanFrame & frame)
   switch (res_state) {
     case kResStartButton:
       if (changed) {
+        if (!receive_only_ && (!checkSafety() || !can_online_ || last_vcu_mission_mode_ == 1)) break;
         if (!vcuGoGateOpen()) {
           RCLCPP_WARN(get_logger(),
             "RES GO ignored: VCU self-check gate closed (vcu_state=%u, seen=%d).",
@@ -457,7 +563,9 @@ void CANInterfaceNode::parseResFrame(const CanFrame & frame)
       }
       break;
     case kResEmergency:
-      if (changed) {
+      if (!receive_only_ && !brake_bench_mode_) {
+        latchEmergency("RES EMERGENCY", true);
+      } else if (changed) {
         publishEmergency(true);
         RCLCPP_ERROR(get_logger(), "RES EMERGENCY pressed!");
       }
