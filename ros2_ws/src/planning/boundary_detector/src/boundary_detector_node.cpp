@@ -1,4 +1,5 @@
 #include "boundary_detector/boundary_detector_node.hpp"
+#include "boundary_detector/local_pairing.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -495,18 +496,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeLocalFrameCenterline(
     double lateral;
   };
 
-  struct Candidate
-  {
-    double forward;
-    double lateral;
-    double cost;
-    std::size_t left_index;
-    std::size_t right_index;
-    double x;
-    double y;
-    double tangent_x;
-    double tangent_y;
-  };
+  using local_pairing::Candidate;
 
   const double yaw = yawFromPose(current_pose_);
   std::vector<SideCone> left_cones;
@@ -577,25 +567,12 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computeLocalFrameCenterline(
         2.0 * (1.0 - heading_alignment) + 0.05 * (left.forward + right.forward);
       pair_candidates.push_back({
         center_forward, center_lateral, cost, left_index, right_index, cx, cy,
-        tangent_x, tangent_y});
+        tangent_x, tangent_y, {left.x, left.y}, {right.x, right.y}});
     }
   }
 
-  std::sort(pair_candidates.begin(), pair_candidates.end(),
-    [](const Candidate & lhs, const Candidate & rhs) {
-      return lhs.cost < rhs.cost;
-    });
-
-  std::vector<bool> used_left(left_cones.size(), false);
-  std::vector<bool> used_right(right_cones.size(), false);
-  std::vector<Candidate> candidates;
-  candidates.reserve(pair_candidates.size());
-  for (const auto & candidate : pair_candidates) {
-    if (used_left[candidate.left_index] || used_right[candidate.right_index]) continue;
-    used_left[candidate.left_index] = true;
-    used_right[candidate.right_index] = true;
-    candidates.push_back(candidate);
-  }
+  auto candidates = local_pairing::selectPairs(
+    pair_candidates, left_cones.size(), right_cones.size());
 
   std::sort(candidates.begin(), candidates.end(),
     [](const Candidate & lhs, const Candidate & rhs) {
@@ -1150,18 +1127,7 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
     return lane;
   }
 
-  struct Candidate
-  {
-    double forward;
-    double lateral;
-    double cost;
-    std::size_t left_index;
-    std::size_t right_index;
-    double x;
-    double y;
-    double tangent_x;
-    double tangent_y;
-  };
+  using local_pairing::Candidate;
 
   const double yaw = yawFromPose(current_pose_);
   const auto in_window = [this, yaw](const auto & cone) {
@@ -1225,24 +1191,13 @@ autoware_msgs::msg::Lane BoundaryDetectorNode::computePairedCenterline(
         side_penalty + 2.0 * (1.0 - heading_alignment);
       pair_candidates.push_back({
         center_forward, center_lateral, cost, left_index, right_index, cx, cy,
-        tangent_x, tangent_y});
+        tangent_x, tangent_y, {left.position.x, left.position.y},
+        {right.position.x, right.position.y}});
     }
   }
 
-  std::sort(pair_candidates.begin(), pair_candidates.end(),
-    [](const Candidate & lhs, const Candidate & rhs) {
-      return lhs.cost < rhs.cost;
-    });
-
-  std::vector<bool> used_left(map.blue_cones.size(), false);
-  std::vector<bool> used_right(map.yellow_cones.size(), false);
-  std::vector<Candidate> candidates;
-  for (const auto & candidate : pair_candidates) {
-    if (used_left[candidate.left_index] || used_right[candidate.right_index]) continue;
-    used_left[candidate.left_index] = true;
-    used_right[candidate.right_index] = true;
-    candidates.push_back(candidate);
-  }
+  auto candidates = local_pairing::selectPairs(
+    pair_candidates, map.blue_cones.size(), map.yellow_cones.size());
 
   std::sort(candidates.begin(), candidates.end(),
     [](const Candidate & lhs, const Candidate & rhs) {

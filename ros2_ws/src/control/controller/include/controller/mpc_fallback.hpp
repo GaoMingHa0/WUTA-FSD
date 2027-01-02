@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <optional>
+#include <string>
 
 namespace controller {
 class MpcFallback {
@@ -83,27 +84,45 @@ public:
   }
 
   std::optional<double> historicalSteer(Time now, const MpcState &measured,
-      const MpcReference &ref, const MpcConfig &cfg, double previous, double dt) const {
+      const MpcReference &ref, const MpcConfig &cfg, double previous, double dt,
+      std::string &rejection) const {
+    rejection.clear();
     const double age = seconds(now - solved_);
-    if (age < 0 || age > limits.max_age_sec || age >= cfg.dt * steering_.size() ||
-        ref.inputs.size() < static_cast<size_t>(cfg.min_horizon) ||
-        ref.states.size() != ref.inputs.size() + 1) return std::nullopt;
+    const auto reject = [&](const std::string &reason) {
+      rejection = reason;
+      if (!steering_.empty()) rejection += " age_ms=" + std::to_string(age * 1000);
+      return std::nullopt;
+    };
+    if (steering_.empty()) return reject("no_history");
+    if (age < 0 || age > limits.max_age_sec) return reject("history_age");
+    if (age >= cfg.dt * steering_.size()) return reject("prediction_exhausted");
+    if (ref.inputs.size() < static_cast<size_t>(cfg.min_horizon) ||
+        ref.states.size() != ref.inputs.size() + 1) return reject("invalid_reference: " + ref.status);
     const double index = age / cfg.dt;
     const size_t k = static_cast<size_t>(index);
     const double fraction = index - k;
     // 预测状态从 t+dt 开始，参考状态从 t 开始。航向跨 ±π 时沿短弧插值。
-    const auto matches = [&](const MpcState &a, const MpcState &b, const MpcState &actual) {
+    const auto matches = [&](const char *source, const MpcState &a, const MpcState &b,
+                             const MpcState &actual) {
       const MpcState expected = a + fraction * (b - a);
       const double yaw = a[2] + fraction * std::remainder(b[2] - a[2], 2 * M_PI);
-      return (expected.head<2>() - actual.head<2>()).norm() <= limits.position &&
-             std::abs(std::remainder(yaw - actual[2], 2 * M_PI)) <= limits.yaw &&
-             (expected.tail<2>() - actual.tail<2>()).norm() <= limits.velocity;
+      const auto within = [&](const char *name, double error, double limit) {
+        if (error <= limit) return true;
+        reject(std::string(source) + name + "=" + std::to_string(error) +
+               " limit=" + std::to_string(limit));
+        return false;
+      };
+      return within(".position_m", (expected.head<2>() - actual.head<2>()).norm(), limits.position) &&
+             within(".yaw_rad", std::abs(std::remainder(yaw - actual[2], 2 * M_PI)), limits.yaw) &&
+             within(".velocity_mps", (expected.tail<2>() - actual.tail<2>()).norm(), limits.velocity);
     };
-    if (k >= steering_.size() || !std::isfinite(steering_[k]) ||
-        !matches(k ? prediction_[k - 1] : origin_, prediction_[k], measured) ||
-        !matches(reference_[k], reference_[k + 1], ref.states.front()) ||
-        k + 2 >= reference_.size() ||
-        !matches(reference_[k + 1], reference_[k + 2], ref.states[1])) return std::nullopt;
+    if (k >= steering_.size() || !std::isfinite(steering_[k])) return reject("invalid_steering");
+    if (!matches("prediction", k ? prediction_[k - 1] : origin_, prediction_[k], measured) ||
+        !matches("reference_now", reference_[k], reference_[k + 1], ref.states.front()))
+      return std::nullopt;
+    if (k + 2 >= reference_.size()) return reject("reference_exhausted");
+    if (!matches("reference_next", reference_[k + 1], reference_[k + 2], ref.states[1]))
+      return std::nullopt;
     // 转角是区间控制量，按预测区间零阶保持，再按控制周期限速。
     const double step = cfg.max_steer_rate * dt;
     return std::clamp(std::clamp(steering_[k], previous - step, previous + step),

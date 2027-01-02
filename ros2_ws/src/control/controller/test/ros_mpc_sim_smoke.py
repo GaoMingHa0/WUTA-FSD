@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -35,21 +36,19 @@ def load_class(path, name):
 def main():
     repo = next(p for p in Path(__file__).resolve().parents if (p / 'WUTA-SIM').is_dir())
     ws = repo / 'WUTA-FSD/ros2_ws'
-    vehicle_class = load_class(
-        repo / 'WUTA-SIM/vehicle_model/src/vehicle_model/vehicle_model/vehicle_model.py',
-        'VehicleModel')
+    sys.path.insert(0, str(repo / 'WUTA-SIM/vehicle_model/src/vehicle_model'))
+    from vehicle_model.vehicle_model import VehicleModel
     ins_class = load_class(repo / 'WUTA-SIM/ins_simulator/ins_simulator/ins_simulator.py',
                           'INSSimulator')
     rclpy.init(args=['--ros-args', '-r', '/sim/can_control_command:=/control/command',
-                     '-p', 'wheel_base:=1.614', '-p', 'max_steer_angle:=28.0',
-                     '-p', 'max_accel:=5.0', '-p', 'start_y:=0.4',
+                     '-p', 'start_y:=0.4',
                      '-p', 'position_noise_std:=0.0', '-p', 'yaw_noise_std_deg:=0.0',
                      '-p', 'velocity_noise_std:=0.0'])
     nodes = []
     process = None
     with tempfile.TemporaryFile(mode='w+') as log:
         try:
-            vehicle, ins = vehicle_class(), ins_class()
+            vehicle, ins = VehicleModel(), ins_class()
             probe = rclpy.create_node('mpc_sim_probe')
             nodes = [vehicle, ins, probe]
             executor = SingleThreadedExecutor()

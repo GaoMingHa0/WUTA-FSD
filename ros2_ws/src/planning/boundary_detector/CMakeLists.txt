@@ -45,4 +45,10 @@ install(DIRECTORY config/
   DESTINATION share/${PROJECT_NAME}/config
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_local_pairing test/test_local_pairing.cpp)
+  target_include_directories(test_local_pairing PRIVATE include)
+endif()
+
 ament_package()

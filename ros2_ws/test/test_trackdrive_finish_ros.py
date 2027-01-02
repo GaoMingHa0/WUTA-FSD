@@ -12,7 +12,8 @@ from test_cone_colors_ros import MissionInputs, pose, ros
 
 
 COMMON = {'/system/mission_state': 'mission', '/system/lap_count': 'lap',
-          '/localization/pose': 'pose', '/planning/final_waypoints': 'path', '/clock': 'clock'}
+          '/localization/pose': 'pose', '/planning/final_waypoints': 'path', '/clock': 'clock',
+          '/planning/global_path_ready': 'global_path_ready'}
 
 
 @pytest.fixture
@@ -67,7 +68,12 @@ def test_fixed_stop_from_projection(ros, laps, curved):
                     for t in (i*math.pi/64 for i in range(4, 132)))
         x, y = 0., 0.
     else:
-        line = lane([(i, 0) for i in range(-10, 51)] + [(i, 20) for i in range(50, -11, -1)])
+        # 保持冲线直道不变，回程用半径 10 m 的半圆连接，整环也必须可执行。
+        angles = [i * math.pi / 32 for i in range(1, 32)]
+        line = lane([(i, 0) for i in range(-10, 51)] +
+                    [(50+10*math.sin(t), 10-10*math.cos(t)) for t in angles] +
+                    [(i, 20) for i in range(50, -11, -1)] +
+                    [(-10-10*math.sin(t), 10+10*math.cos(t)) for t in angles])
         x, y = 2.35, .4
 
     def send():

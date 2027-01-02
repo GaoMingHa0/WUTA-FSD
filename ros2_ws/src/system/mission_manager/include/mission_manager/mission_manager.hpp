@@ -67,6 +67,7 @@ private:
   bool map_closed_{false};
   bool map_quality_ok_{false};
   bool global_centerline_ready_{false};
+  bool global_path_ready_{false};
   bool mode_selected_{false};     // 已由 AMI 选过任务模式（0x501 模式字节到达过）
   uint32_t go_received_count_{0};  // Diagnostic counter; includes consumed GO events.
   bool start_requested_{false};   // RES GO 放行（0x1E4 Byte1=0x13 → /system/start_command）
@@ -101,6 +102,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr start_command_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_complete_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr global_centerline_ready_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr global_path_ready_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr lap_count_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_data_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr imu_data_sub_;

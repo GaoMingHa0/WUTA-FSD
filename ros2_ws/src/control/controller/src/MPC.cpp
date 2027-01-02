@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <sstream>
 #include <stdexcept>
 
 namespace controller {
@@ -360,26 +361,41 @@ MpcResult MPC::solve(const MpcState &measured, const MpcReference &ref, const Mp
   for (int k = 0; k < n; ++k)
     U.segment<2>(2 * k) = applied;
   Vector w = (G * U).cwiseMax(lower).cwiseMin(upper), dual = Vector::Zero(5 * n);
-  bool converged = false;
-  for (int iteration = 0; iteration < cfg_.max_iterations; ++iteration) {
+  bool converged = false, timed_out = false;
+  double primal = 0, residual = 0;
+  int iterations = 0;
+  while (iterations < cfg_.max_iterations) {
+    ++iterations;
     U = factor.solve(-g + cfg_.rho * G.transpose() * (w - dual));
     Vector gu = G * U, old = w;
     w = (gu + dual).cwiseMax(lower).cwiseMin(upper);
     dual += gu - w;
-    double primal = (gu - w).lpNorm<Eigen::Infinity>();
-    double residual = (cfg_.rho * G.transpose() * (w - old)).lpNorm<Eigen::Infinity>();
+    primal = (gu - w).lpNorm<Eigen::Infinity>();
+    residual = (cfg_.rho * G.transpose() * (w - old)).lpNorm<Eigen::Infinity>();
     if (primal < cfg_.tolerance && residual < cfg_.tolerance) {
       converged = true;
       break;
     }
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >
-        cfg_.max_solve_time)
+        cfg_.max_solve_time) {
+      timed_out = true;
       break;
+    }
   }
   Vector gu = G * U;
   if (!converged || !U.allFinite() || (gu - lower).minCoeff() < -cfg_.tolerance ||
       (upper - gu).minCoeff() < -cfg_.tolerance) {
-    result.status = "QP did not converge within budget";
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const char *reason = !U.allFinite() ? "nonfinite_solution" :
+        converged ? "constraint_violation" : timed_out ? "time_limit" : "iteration_limit";
+    std::ostringstream out;
+    out << "QP failed: reason=" << reason
+        << " elapsed_ms=" << std::chrono::duration<double, std::milli>(elapsed).count()
+        << " budget_ms=" << cfg_.max_solve_time * 1000
+        << " iterations=" << iterations << '/' << cfg_.max_iterations
+        << " primal_residual=" << primal << " dual_residual=" << residual
+        << " tolerance=" << cfg_.tolerance << " horizon=" << n << '/' << cfg_.horizon;
+    result.status = out.str();
     return result;
   }
   result.input = U.head<2>();

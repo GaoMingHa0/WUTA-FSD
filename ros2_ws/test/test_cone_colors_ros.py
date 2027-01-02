@@ -166,6 +166,7 @@ class MissionInputs:
             '/system/emergency': 'emergency',
             '/system/devices_inspection': 'inspection', '/system/lidar_ready': 'old_ready',
             '/system/mission_complete': 'complete', '/planning/global_centerline_ready': 'global_ready',
+            '/planning/global_path_ready': 'global_path_ready',
         }, params_file=params_file)
         self.cloud = ros.publisher(PointCloud2, 'cloud')
         self.ins = ros.publisher(UInt8, 'ins')

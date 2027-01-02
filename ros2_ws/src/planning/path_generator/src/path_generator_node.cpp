@@ -1,4 +1,5 @@
 #include "path_generator/path_generator_node.hpp"
+#include <Eigen/SparseCholesky>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -71,6 +72,22 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     "trackdrive.speed.launch.distance", trackdrive_launch_distance_);
   trackdrive_resample_spacing_ = declare_parameter(
     "trackdrive.path.resample_spacing", trackdrive_resample_spacing_);
+  trackdrive_smoothing_sigma_ = declare_parameter(
+    "trackdrive.path.smoothing_sigma", trackdrive_smoothing_sigma_);
+  trackdrive_max_shift_ = declare_parameter(
+    "trackdrive.path.max_centerline_shift", trackdrive_max_shift_);
+  const double wheel_base = declare_parameter("trackdrive.path.wheel_base", 1.614);
+  const double rear_length = declare_parameter("trackdrive.path.rear_length", 0.807);
+  const double steer_deg = declare_parameter("trackdrive.path.max_steer_angle", 28.0);
+  if (!(std::isfinite(wheel_base) && wheel_base > rear_length && rear_length > 0.0 &&
+        steer_deg > 0.0 && steer_deg < 90.0 && std::isfinite(trackdrive_max_shift_) &&
+        trackdrive_max_shift_ > 0.0 && std::isfinite(trackdrive_resample_spacing_) &&
+        trackdrive_resample_spacing_ >= 0.2 && std::isfinite(trackdrive_smoothing_sigma_) &&
+        trackdrive_smoothing_sigma_ >= 0.1)) {
+    throw std::invalid_argument("高速循迹路径几何、平滑尺度或输出间距参数无效");
+  }
+  const double tangent = std::tan(steer_deg * M_PI / 180.0);
+  trackdrive_max_curvature_ = tangent / std::hypot(wheel_base, rear_length * tangent);
   trackdrive_min_forward_target_ = declare_parameter(
     "trackdrive.path.min_forward_target", trackdrive_min_forward_target_);
   trackdrive_full_speed_forward_distance_ = declare_parameter(
@@ -215,6 +232,9 @@ PathGeneratorNode::PathGeneratorNode(const rclcpp::NodeOptions & options)
     std::bind(&PathGeneratorNode::onPose, this, std::placeholders::_1));
 
   const auto status_qos = rclcpp::QoS(1).reliable().transient_local();
+  global_path_ready_pub_ = create_publisher<std_msgs::msg::Bool>(
+    "/planning/global_path_ready", status_qos);
+  clearGlobalPath();
   global_centerline_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
     "/planning/global_centerline_ready", status_qos,
     std::bind(
@@ -331,7 +351,7 @@ void PathGeneratorNode::onPose(const geometry_msgs::msg::PoseStamped::SharedPtr 
     return;
   }
 
-  if (global_trackdrive_lane_ready_ && referenceReady() &&
+  if (!global_trackdrive_lane_.waypoints.empty() && referenceReady() &&
       !global_publish_time_.alive(std::max(0.02, trackdrive_global_publish_period_sec_))) {
     publishGlobalTrackdriveHorizon();
     global_publish_time_.touch();
@@ -342,11 +362,17 @@ void PathGeneratorNode::onGlobalCenterlineReady(
   const std_msgs::msg::Bool::SharedPtr msg)
 {
   global_centerline_ready_ = msg->data;
-  if (!global_centerline_ready_) {
-    global_trackdrive_lane_ready_ = false;
-    global_progress_ready_ = false;
-    cached_global_horizon_ready_ = false;
-  }
+  if (!global_centerline_ready_ && !frozen_centerline_.waypoints.empty()) clearGlobalPath();
+}
+
+void PathGeneratorNode::clearGlobalPath()
+{
+  frozen_centerline_.waypoints.clear();
+  global_trackdrive_lane_.waypoints.clear();
+  global_progress_ready_ = false;
+  cached_global_horizon_ready_ = false;
+  global_publish_time_.reset();
+  global_path_ready_pub_->publish(std_msgs::msg::Bool{});
 }
 
 void PathGeneratorNode::onPathConfidence(
@@ -405,10 +431,8 @@ void PathGeneratorNode::onMissionState(const State::SharedPtr msg)
     skidpad_path_ready_ = false;
     acceleration_path_ready_ = false;
     ebs_path_ready_ = false;
-    global_publish_time_.reset();
-    global_trackdrive_lane_ready_ = false;
-    global_progress_ready_ = false;
-    cached_global_horizon_ready_ = false;
+    global_centerline_ready_ = false;
+    clearGlobalPath();
   }
 
   if (!referenceReady()) return;
@@ -502,30 +526,34 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
   }
   if (mission_mode_ != State::MISSION_TRACKDRIVE) return;
   if (!trackdrive_finish_path_.waypoints.empty()) return;
-  if (!trackdriveStateActive() || msg->header.frame_id != "map" || msg->waypoints.size() < 2) return;
-  for (const auto & waypoint : msg->waypoints) {
-    const auto & p = waypoint.pose.pose.position;
-    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return;
+  if (!trackdriveStateActive()) return;
+  const bool global = global_centerline_ready_ || system_state_ != State::EXPLORE;
+  const auto min_points = global ? std::max(3, trackdrive_global_min_points_) : 2;
+  if (msg->header.frame_id != "map" || msg->waypoints.size() < static_cast<std::size_t>(min_points) ||
+      !std::all_of(msg->waypoints.begin(), msg->waypoints.end(), [](const auto & wp) {
+        const auto & p = wp.pose.pose.position;
+        return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+      })) {
+    if (global) {
+      clearGlobalPath();
+      waypoints_pub_->publish(autoware_msgs::msg::Lane{});
+    }
+    return;
   }
-
-  const bool short_centerline = msg->waypoints.size() <=
-    static_cast<std::size_t>(std::max(2, trackdrive_short_centerline_points_));
-  const bool closed_map_lane =
-    system_state_ != State::EXPLORE &&
-    msg->waypoints.size() >=
-      static_cast<std::size_t>(std::max(3, trackdrive_global_min_points_));
-  if (global_centerline_ready_ || closed_map_lane) {
-    if (!sameLaneGeometry(global_trackdrive_lane_, *msg)) {
-      cached_global_horizon_ready_ = false;
-      global_progress_ready_ = false;
+  if (global) {
+    if (!sameLaneGeometry(frozen_centerline_, *msg)) {
+      clearGlobalPath();
+      frozen_centerline_ = *msg;
+      global_trackdrive_lane_ = optimizeTrackdriveRing(*msg);
+      if (global_trackdrive_lane_.waypoints.empty()) {
+        RCLCPP_ERROR(get_logger(), "冻结中心线未通过全环几何验收，禁止发布比赛路径");
+      }
     }
-    global_trackdrive_lane_ = *msg;
-    global_trackdrive_lane_ready_ = msg->waypoints.size() >= 3;
-    if (trackdriveFinishRequired()) {
+    if (global_trackdrive_lane_.waypoints.empty()) {
+      waypoints_pub_->publish(autoware_msgs::msg::Lane{});
+    } else if (trackdriveFinishRequired()) {
       publishFinishPath();
-      return;
-    }
-    if (global_trackdrive_lane_ready_ && referenceReady()) {
+    } else if (referenceReady()) {
       publishGlobalTrackdriveHorizon();
     }
     return;
@@ -539,7 +567,17 @@ void PathGeneratorNode::onCenterline(const autoware_msgs::msg::Lane::SharedPtr m
     publishFinishPath();
     return;
   }
-  publishTrackdriveLane(*msg, short_centerline);
+  bool shortened = false;
+  auto lane = buildTrackdriveGeometry(*msg, shortened);
+  if (shortened) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+      "高速循迹路径超出曲率或偏移限制，仅保留可行前缀（%zu 点）", lane.waypoints.size());
+    if (lane.waypoints.size() < 3) lane.waypoints.clear();
+  }
+  const bool short_source = msg->waypoints.size() <=
+    static_cast<std::size_t>(std::max(2, trackdrive_short_centerline_points_));
+  applyTrackdriveSpeedProfile(lane);
+  publishTrackdriveLane(std::move(lane), shortened || short_source);
 }
 
 bool PathGeneratorNode::trackdriveFinishRequired() const
@@ -553,9 +591,10 @@ void PathGeneratorNode::publishFinishPath()
   if (!referenceReady()) return;
   if (finish_origin_.header.frame_id.empty()) finish_origin_ = current_pose_;
   if (trackdrive_finish_path_.waypoints.empty()) {
-    if (global_trackdrive_lane_ready_) {
+    if (!global_trackdrive_lane_.waypoints.empty()) {
       trackdrive_finish_path_ = buildTrackdriveFinishPath(global_trackdrive_lane_, true);
-    } else if (local_line_time_.fresh(now())) {
+    } else if (system_state_ == State::EXPLORE && !global_centerline_ready_ &&
+               local_line_time_.fresh(now())) {
       trackdrive_finish_path_ = buildTrackdriveFinishPath(local_trackdrive_lane_, false);
     }
   }
@@ -573,23 +612,11 @@ autoware_msgs::msg::Lane PathGeneratorNode::buildTrackdriveFinishPath(
 {
   autoware_msgs::msg::Lane output;
   output.header.frame_id = "map";
-  // 从冲线前几个顶点展开闭环，避免在接缝处截断或重置曲率。
-  auto geometry = source;
-  if (closed) {
-    auto & ring = geometry.waypoints;
-    const auto distance = [this](const auto & wp) {
-      const auto & p = wp.pose.pose.position;
-      return std::hypot(p.x - finish_origin_.pose.position.x, p.y - finish_origin_.pose.position.y);
-    };
-    const auto nearest = std::min_element(ring.begin(), ring.end(),
-      [&](const auto & a, const auto & b) {return distance(a) < distance(b);});
-    const auto start = (nearest - ring.begin() + ring.size() - std::min<std::size_t>(4, ring.size()/2)) % ring.size();
-    std::rotate(ring.begin(), ring.begin() + start, ring.end());
-    ring.push_back(ring.front());
-  }
-  auto lane = resampleTrackdriveLane(geometry);
-  smoothTrackdriveLane(lane);
-  applyTrackdriveSpeedProfile(lane);
+  // 全环已验收，冲线后沿原环跨接缝取点，不再对停车段做局部平滑。
+  bool shortened = false;
+  auto lane = closed ? source : buildTrackdriveGeometry(source, shortened);
+  applyTrackdriveSpeedProfile(lane, false, closed);
+  if (closed) lane.waypoints.push_back(lane.waypoints.front());
   const auto & points = lane.waypoints;
   if (points.size() < 2) return output;
   const auto & position = finish_origin_.pose.position;
@@ -615,13 +642,15 @@ autoware_msgs::msg::Lane PathGeneratorNode::buildTrackdriveFinishPath(
   const double cap = trackdriveConfidenceCap();
   double brake_speed = 0.0;
   double walked = 0.0;
-  for (std::size_t i = best; i < segments; ++i) {
+  const auto count = closed ? segments + 1 : segments - best;
+  for (std::size_t offset = 0; offset < count; ++offset) {
+    const auto i = (best + offset) % segments;
     const auto & a = points[i].pose.pose.position;
     const auto & b = points[i + 1].pose.pose.position;
     const double length = std::hypot(b.x - a.x, b.y - a.y);
     if (length < 1e-6) continue;
-    if (i == best) walked = -best_ratio * length;
-    const double end = walked + length;
+    if (offset == 0) walked = -best_ratio * length;
+    const double end = walked + (offset == segments ? best_ratio : 1.0) * length;
     const auto append = [&](double s) {
       const double t = std::clamp((s - walked) / length, 0.0, 1.0);
       auto wp = points[i];
@@ -637,11 +666,17 @@ autoware_msgs::msg::Lane PathGeneratorNode::buildTrackdriveFinishPath(
       }
       output.waypoints.push_back(wp);
     };
-    if (i == best) append(0.0);
+    if (offset == 0) append(0.0);
     if (brake > std::max(0.0, walked) && brake < end) append(brake);
     if (end >= stop - 1e-6) {
       append(stop);
-      assignCurvature(output);
+      // 新插入的停车锚点改变了局部弦长，须按最终坐标重新检查，不能截短停车距离。
+      applyTrackdriveSpeedProfile(output, true);
+      for (const auto & wp : output.waypoints) {
+        if (std::abs(wp.twist.twist.angular.z) > trackdrive_max_curvature_) {
+          return autoware_msgs::msg::Lane{};
+        }
+      }
       return output;
     }
     if (end > 1e-6) append(end);
@@ -650,12 +685,12 @@ autoware_msgs::msg::Lane PathGeneratorNode::buildTrackdriveFinishPath(
   return autoware_msgs::msg::Lane{};
 }
 
-void PathGeneratorNode::publishTrackdriveLane(
-  const autoware_msgs::msg::Lane & source, bool short_source)
+bool PathGeneratorNode::publishTrackdriveLane(autoware_msgs::msg::Lane lane, bool short_source)
 {
-  auto lane = resampleTrackdriveLane(source);
-  smoothTrackdriveLane(lane);
-  applyTrackdriveSpeedProfile(lane);
+  if (lane.waypoints.size() < 2 || !trackdriveLaneHasForwardTarget(lane)) {
+    waypoints_pub_->publish(autoware_msgs::msg::Lane{});
+    return false;
+  }
   const double max_velocity = activeTrackdriveMaxVelocity();
   if (short_source) {
     const double velocity_cap = std::clamp(
@@ -664,8 +699,7 @@ void PathGeneratorNode::publishTrackdriveLane(
       waypoint.twist.twist.linear.x = std::min(waypoint.twist.twist.linear.x, velocity_cap);
     }
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-      "Short Trackdrive centerline (%zu source waypoints); capping speed to %.2f m/s",
-      source.waypoints.size(), velocity_cap);
+      "探索路径较短（%zu 点），限速 %.2f m/s", lane.waypoints.size(), velocity_cap);
   }
 
   double path_length = 0.0;
@@ -692,16 +726,12 @@ void PathGeneratorNode::publishTrackdriveLane(
       std::min(waypoint.twist.twist.linear.x, effective_cap);
   }
 
-  if (!lane.waypoints.empty() && lane.waypoints.back().twist.twist.linear.x <= 0.0) {
+  if (lane.waypoints.back().twist.twist.linear.x <= 0.0) {
     waypoints_pub_->publish(autoware_msgs::msg::Lane{});
-    return;
-  }
-  if (!trackdriveLaneHasForwardTarget(lane)) {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-      "Rejected reverse/no-forward Trackdrive lane (%zu waypoints)", lane.waypoints.size());
-    return;
+    return false;
   }
   waypoints_pub_->publish(lane);
+  return true;
 }
 
 bool PathGeneratorNode::updateGlobalTrackdriveProgress()
@@ -760,15 +790,15 @@ double PathGeneratorNode::distanceToCachedHorizonEnd() const
 {
   const auto & waypoints = global_trackdrive_lane_.waypoints;
   if (!cached_global_horizon_ready_ || waypoints.size() < 3) return 0.0;
+  // 进度跳过切片末端时必须重切，不能把下一整圈算作剩余前瞻。
+  const auto offset = (global_progress_index_ + waypoints.size() -
+    cached_global_horizon_start_index_) % waypoints.size();
+  const auto & points = cached_global_horizon_.waypoints;
   double distance = 0.0;
-  std::size_t index = global_progress_index_;
-  for (std::size_t step = 0; step < waypoints.size(); ++step) {
-    if (index == cached_global_horizon_end_index_) return distance;
-    const std::size_t next_index = (index + 1) % waypoints.size();
-    const auto & current = waypoints[index].pose.pose.position;
-    const auto & next = waypoints[next_index].pose.pose.position;
-    distance += std::hypot(next.x - current.x, next.y - current.y);
-    index = next_index;
+  for (std::size_t i = offset + 1; i < points.size(); ++i) {
+    const auto & a = points[i-1].pose.pose.position;
+    const auto & b = points[i].pose.pose.position;
+    distance += std::hypot(b.x - a.x, b.y - a.y);
   }
   return distance;
 }
@@ -796,7 +826,7 @@ autoware_msgs::msg::Lane PathGeneratorNode::sliceGlobalTrackdriveHorizon()
       break;
     }
   }
-  cached_global_horizon_end_index_ = index;
+  cached_global_horizon_start_index_ = start_index;
   return horizon;
 }
 
@@ -810,7 +840,7 @@ void PathGeneratorNode::publishGlobalTrackdriveHorizon()
   }
   const double remaining = distanceToCachedHorizonEnd();
   if (!cached_global_horizon_ready_ ||
-      remaining < std::max(0.0, trackdrive_global_reslice_remaining_distance_)) {
+      remaining <= std::max(0.0, trackdrive_global_reslice_remaining_distance_)) {
     cached_global_horizon_ = sliceGlobalTrackdriveHorizon();
     cached_global_horizon_ready_ = true;
   } else {
@@ -824,7 +854,11 @@ void PathGeneratorNode::publishGlobalTrackdriveHorizon()
       "Frozen global centerline has no usable local horizon.");
     return;
   }
-  publishTrackdriveLane(cached_global_horizon_, false);
+  auto lane = cached_global_horizon_;
+  applyTrackdriveSpeedProfile(lane, false, true);
+  std_msgs::msg::Bool ready;
+  ready.data = publishTrackdriveLane(std::move(lane), false);
+  global_path_ready_pub_->publish(ready);
 }
 
 bool PathGeneratorNode::referenceReady() const
@@ -919,84 +953,222 @@ void PathGeneratorNode::updateTrackdriveLaunchDistance(
   trackdrive_launch_traveled_ += step;
 }
 
-autoware_msgs::msg::Lane PathGeneratorNode::resampleTrackdriveLane(
-  const autoware_msgs::msg::Lane & input) const
+namespace
 {
-  if (input.waypoints.size() < 2 || trackdrive_resample_spacing_ <= 0.05) {
-    return input;
-  }
+using Point = geometry_msgs::msg::Point;
+using Points = std::vector<Point>;
 
-  autoware_msgs::msg::Lane output;
-  output.header = input.header;
-  const double spacing = std::max(0.2, trackdrive_resample_spacing_);
-
-  const auto append_point = [&output, this](
-      const autoware_msgs::msg::Waypoint & source,
-      double x, double y, double z, double yaw) {
-    autoware_msgs::msg::Waypoint wp = source;
-    wp.pose.pose.position.x = x;
-    wp.pose.pose.position.y = y;
-    wp.pose.pose.position.z = z;
-    wp.pose.pose.orientation.x = 0.0;
-    wp.pose.pose.orientation.y = 0.0;
-    wp.pose.pose.orientation.z = std::sin(yaw * 0.5);
-    wp.pose.pose.orientation.w = std::cos(yaw * 0.5);
-    wp.twist.twist.linear.x = trackdrive_explore_max_velocity_;
-    output.waypoints.push_back(wp);
-  };
-
-  for (std::size_t i = 0; i + 1 < input.waypoints.size(); ++i) {
-    const auto & from = input.waypoints[i];
-    const auto & to = input.waypoints[i + 1];
-    const double x0 = from.pose.pose.position.x;
-    const double y0 = from.pose.pose.position.y;
-    const double z0 = from.pose.pose.position.z;
-    const double x1 = to.pose.pose.position.x;
-    const double y1 = to.pose.pose.position.y;
-    const double z1 = to.pose.pose.position.z;
-    const double dx = x1 - x0;
-    const double dy = y1 - y0;
-    const double dz = z1 - z0;
-    const double length = std::hypot(dx, dy);
-    if (length < 1e-3) continue;
-
-    const double yaw = std::atan2(dy, dx);
-    const int segments = std::max(1, static_cast<int>(std::ceil(length / spacing)));
-    for (int step = 0; step <= segments; ++step) {
-      if (!output.waypoints.empty() && step == 0) continue;
-      const double ratio = static_cast<double>(step) / segments;
-      append_point(from, x0 + dx * ratio, y0 + dy * ratio, z0 + dz * ratio, yaw);
-    }
-  }
-  return output;
+double distanceXY(const Point & a, const Point & b)
+{
+  return std::hypot(b.x - a.x, b.y - a.y);
 }
 
-void PathGeneratorNode::smoothTrackdriveLane(autoware_msgs::msg::Lane & lane) const
+Points sampleByArc(const Points & points, double spacing)
 {
-  auto & waypoints = lane.waypoints;
-  if (waypoints.size() < 3) return;
-  for (int pass = 0; pass < 3; ++pass) {
-    for (std::size_t i = 1; i + 1 < waypoints.size(); ++i) {
-      const auto & previous = waypoints[i - 1].pose.pose.position;
-      const auto & current = waypoints[i].pose.pose.position;
-      const auto & next = waypoints[i + 1].pose.pose.position;
-      waypoints[i].pose.pose.position.x =
-        0.25 * previous.x + 0.50 * current.x + 0.25 * next.x;
-      waypoints[i].pose.pose.position.y =
-        0.25 * previous.y + 0.50 * current.y + 0.25 * next.y;
+  if (points.size() < 2) return {};
+  std::vector<double> arc(points.size());
+  for (std::size_t i = 1; i < points.size(); ++i) {
+    arc[i] = arc[i - 1] + distanceXY(points[i - 1], points[i]);
+  }
+  // 拒绝异常坐标产生的超长折线，避免按错误弧长分配内存。
+  if (arc.back() < 1e-3 || !std::isfinite(arc.back()) || arc.back() / spacing > 100000) {
+    return {};
+  }
+  const auto count = static_cast<std::size_t>(std::ceil(arc.back() / spacing));
+  Points result(count + 1);
+  result.front() = points.front();
+  result.back() = points.back();
+  std::size_t j = 1;
+  for (std::size_t i = 1; i < count; ++i) {
+    const double s = arc.back() * i / count;
+    while (j + 1 < arc.size() && arc[j] <= s) ++j;
+    const auto & a = points[j - 1];
+    const auto & b = points[j];
+    const double t = (s - arc[j - 1]) / (arc[j] - arc[j - 1]);
+    result[i].x = a.x + t * (b.x - a.x);
+    result[i].y = a.y + t * (b.y - a.y);
+    result[i].z = a.z + t * (b.z - a.z);
+  }
+  return result;
+}
+
+// 在等弧长网格上做对称卷积。端点奇延拓，保留端点且不让直线收缩。
+Points smoothByArc(const Points & grid, double step, double sigma)
+{
+  const int last = static_cast<int>(grid.size()) - 1;
+  const int radius = static_cast<int>(std::min<double>(last, std::ceil(3 * sigma / step)));
+  std::vector<double> weights(radius + 1);
+  double total = 0.0;
+  for (int j = 0; j <= radius; ++j) {
+    const double x = j * step / sigma;
+    weights[j] = std::exp(-0.5 * x * x);
+    total += (j ? 2 : 1) * weights[j];
+  }
+  auto result = grid;
+  for (int i = 1; i < last; ++i) {
+    double x = 0.0, y = 0.0;
+    for (int j = -radius; j <= radius; ++j) {
+      const int k = i + j;
+      const int edge = std::clamp(k, 0, last);
+      const auto & p = grid[2 * edge - k];
+      const double w = weights[std::abs(j)];
+      x += w * (2 * grid[edge].x - p.x);
+      y += w * (2 * grid[edge].y - p.y);
+    }
+    result[i].x = x / total;
+    result[i].y = y / total;
+  }
+  return result;
+}
+
+double signedCurvature(const Point & a, const Point & b, const Point & c)
+{
+  const double denom = distanceXY(a, b) * distanceXY(b, c) * distanceXY(a, c);
+  if (denom < 1e-12) return 0.0;
+  return 2 * ((b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x)) / denom;
+}
+
+bool feasibleTurn(const Point & a, const Point & b, const Point & c, double limit)
+{
+  // 共线折返的叉积也是零，不能当直线通过。
+  return (b.x-a.x)*(c.x-b.x) + (b.y-a.y)*(c.y-b.y) > 0.0 &&
+         std::abs(signedCurvature(a, b, c)) <= limit;
+}
+}  // namespace
+
+autoware_msgs::msg::Lane PathGeneratorNode::optimizeTrackdriveRing(
+  const autoware_msgs::msg::Lane & source) const
+{
+  Points raw;
+  for (const auto & wp : source.waypoints) {
+    const auto & p = wp.pose.pose.position;
+    if (raw.empty() || distanceXY(raw.back(), p) >= 1e-3) raw.push_back(p);
+  }
+  if (raw.size() > 1 && distanceXY(raw.back(), raw.front()) < 1e-3) raw.pop_back();
+  if (raw.size() < 3) return autoware_msgs::msg::Lane{};
+  raw.push_back(raw.front());
+  auto grid = sampleByArc(raw, 0.1);
+  if (grid.size() < 6) return autoware_msgs::msg::Lane{};
+  grid.pop_back();
+  const int n = static_cast<int>(grid.size());
+  double length = 0.0;
+  for (std::size_t i = 1; i < raw.size(); ++i) length += distanceXY(raw[i-1], raw[i]);
+  const double step = length / n;
+
+  // 周期二阶差分 D 的 DᵀD 每行系数为 [1,-4,6,-4,1]，首尾同样参与优化。
+  using Matrix = Eigen::SparseMatrix<double>;
+  Matrix penalty(n, n);
+  penalty.reserve(Eigen::VectorXi::Constant(n, 5));
+  Eigen::MatrixX2d input(n, 2);
+  constexpr double stencil[] = {1.0, -4.0, 6.0, -4.0, 1.0};
+  for (int i = 0; i < n; ++i) {
+    input.row(i) << grid[i].x, grid[i].y;
+    for (int offset = -2; offset <= 2; ++offset) {
+      penalty.insert((i + offset + n) % n, i) = stencil[offset + 2];
     }
   }
-  for (std::size_t i = 0; i < waypoints.size(); ++i) {
-    const std::size_t prev_index = i == 0 ? 0 : i - 1;
-    const std::size_t next_index = i + 1 >= waypoints.size() ? i : i + 1;
-    const auto & previous = waypoints[prev_index].pose.pose.position;
-    const auto & next = waypoints[next_index].pose.pose.position;
-    const double yaw = std::atan2(next.y - previous.y, next.x - previous.x);
-    waypoints[i].pose.pose.orientation.x = 0.0;
-    waypoints[i].pose.pose.orientation.y = 0.0;
-    waypoints[i].pose.pose.orientation.z = std::sin(yaw * 0.5);
-    waypoints[i].pose.pose.orientation.w = std::cos(yaw * 0.5);
+  penalty.makeCompressed();
+  Eigen::SimplicialLDLT<Matrix, Eigen::Lower, Eigen::NaturalOrdering<int>> solver;
+  solver.analyzePattern(penalty);
+  const auto feasible = [this](const Points & ring) {
+      const auto count = ring.size();
+      if (count < 3) return false;
+      for (std::size_t i = 0; i < count; ++i) {
+        if (!feasibleTurn(ring[(i+count-1)%count], ring[i], ring[(i+1)%count],
+                          trackdrive_max_curvature_)) return false;
+      }
+      return true;
+    };
+  for (double scale : {1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0}) {
+    const double sigma = scale * trackdrive_smoothing_sigma_;
+    Matrix system = std::pow(sigma / step, 4) * penalty;
+    system.diagonal().array() += 1.0;
+    solver.factorize(system);
+    if (solver.info() != Eigen::Success) continue;
+    const Eigen::MatrixX2d solution = solver.solve(input);
+    if (!solution.allFinite()) continue;
+    auto curve = grid;
+    double shift = 0.0;
+    for (int i = 0; i < n; ++i) {
+      curve[i].x = solution(i, 0);
+      curve[i].y = solution(i, 1);
+      shift = std::max(shift, distanceXY(curve[i], grid[i]));
+    }
+    if (shift > trackdrive_max_shift_ || !feasible(curve)) continue;
+    curve.push_back(curve.front());
+    auto points = sampleByArc(curve, trackdrive_resample_spacing_);
+    if (points.empty()) continue;
+    points.pop_back();
+    if (!feasible(points)) continue;
+
+    // 固定全环的航向和曲率，后续切片端点也使用环上的真实邻点。
+    autoware_msgs::msg::Lane lane;
+    lane.header = source.header;
+    const auto count = points.size();
+    lane.waypoints.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto & prev = points[(i+count-1)%count];
+      const auto & next = points[(i+1)%count];
+      auto & wp = lane.waypoints.emplace_back();
+      wp.pose.pose.position = points[i];
+      const double yaw = std::atan2(next.y - prev.y, next.x - prev.x);
+      wp.pose.pose.orientation.z = std::sin(0.5 * yaw);
+      wp.pose.pose.orientation.w = std::cos(0.5 * yaw);
+      wp.twist.twist.angular.z = signedCurvature(prev, points[i], next);
+    }
+    RCLCPP_INFO(get_logger(), "全环路径验收通过：%zu 点，正则长度 %.2f m，最大偏移 %.3f m",
+      count, sigma, shift);
+    return lane;
   }
+  return autoware_msgs::msg::Lane{};
+}
+
+autoware_msgs::msg::Lane PathGeneratorNode::buildTrackdriveGeometry(
+  const autoware_msgs::msg::Lane & source, bool & shortened) const
+{
+  autoware_msgs::msg::Lane lane;
+  lane.header = source.header;
+  Points raw;
+  double length = 0.0;
+  for (const auto & wp : source.waypoints) {
+    const auto & p = wp.pose.pose.position;
+    if (!raw.empty()) {
+      const double ds = distanceXY(raw.back(), p);
+      if (ds < 1e-3) continue;
+      length += ds;
+    }
+    raw.push_back(p);
+  }
+  // 平滑与可行性检查只依赖物理距离，不依赖输出点数。
+  const auto grid = sampleByArc(raw, 0.1);
+  if (grid.size() < 2) return lane;
+  const double step = length / (grid.size() - 1);
+  Points best;
+  for (double scale : {1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0}) {
+    auto curve = smoothByArc(grid, step, scale * trackdrive_smoothing_sigma_);
+    for (std::size_t i = 1; i < curve.size(); ++i) {
+      if (distanceXY(grid[i], curve[i]) > trackdrive_max_shift_ ||
+          (i + 1 < curve.size() && !feasibleTurn(
+            curve[i-1], curve[i], curve[i+1], trackdrive_max_curvature_))) {
+        curve.resize(i);
+        break;
+      }
+    }
+    if (curve.size() > best.size()) best = std::move(curve);
+    if (best.size() == grid.size()) break;
+  }
+  shortened = best.size() < grid.size();
+  const auto points = sampleByArc(best, trackdrive_resample_spacing_);
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    if (i && i + 1 < points.size() && !feasibleTurn(
+        points[i-1], points[i], points[i+1], trackdrive_max_curvature_)) {
+      shortened = true;
+      break;
+    }
+    auto & wp = lane.waypoints.emplace_back();
+    wp.pose.pose.position = points[i];
+  }
+  return lane;
 }
 
 void PathGeneratorNode::assignCurvature(autoware_msgs::msg::Lane & lane) const
@@ -1026,7 +1198,8 @@ void PathGeneratorNode::assignCurvature(autoware_msgs::msg::Lane & lane) const
   }
 }
 
-void PathGeneratorNode::applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & lane) const
+void PathGeneratorNode::applyTrackdriveSpeedProfile(
+  autoware_msgs::msg::Lane & lane, bool preserve_stop, bool from_ring) const
 {
   if (lane.waypoints.empty()) return;
 
@@ -1034,49 +1207,24 @@ void PathGeneratorNode::applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & l
   const double min_velocity = activeTrackdriveMinVelocity();
   const double lateral_accel = activeTrackdriveLateralAccelLimit();
 
-  if (lane.waypoints.size() < 3 || max_velocity <= 0.0) {
-    for (auto & wp : lane.waypoints) {
-      wp.twist.twist.linear.x = max_velocity;
-      wp.twist.twist.angular.z = 0.0;
+  auto & points = lane.waypoints;
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    auto & twist = points[i].twist.twist;
+    if (!from_ring) {
+      const auto & prev = points[i ? i - 1 : i].pose.pose.position;
+      const auto & curr = points[i].pose.pose.position;
+      const auto & next = points[std::min(i + 1, points.size() - 1)].pose.pose.position;
+      const double yaw = std::atan2(next.y - prev.y, next.x - prev.x);
+      auto & orientation = points[i].pose.pose.orientation;
+      orientation.x = orientation.y = 0.0;
+      orientation.z = std::sin(0.5 * yaw);
+      orientation.w = std::cos(0.5 * yaw);
+      twist.angular.z = signedCurvature(prev, curr, next);
     }
-    return;
-  }
-
-  for (std::size_t i = 0; i < lane.waypoints.size(); ++i) {
-    const std::size_t prev_index = (i == 0) ? 0 : i - 1;
-    const std::size_t next_index = (i + 1 >= lane.waypoints.size())
-      ? lane.waypoints.size() - 1
-      : i + 1;
-
-    const auto & prev = lane.waypoints[prev_index].pose.pose.position;
-    const auto & curr = lane.waypoints[i].pose.pose.position;
-    const auto & next = lane.waypoints[next_index].pose.pose.position;
-
-    const double ax = curr.x - prev.x;
-    const double ay = curr.y - prev.y;
-    const double bx = next.x - curr.x;
-    const double by = next.y - curr.y;
-    const double cx = next.x - prev.x;
-    const double cy = next.y - prev.y;
-
-    const double a = std::hypot(ax, ay);
-    const double b = std::hypot(bx, by);
-    const double c = std::hypot(cx, cy);
-    double target_velocity = max_velocity;
-    double signed_curvature = 0.0;
-
-    if (a > 1e-3 && b > 1e-3 && c > 1e-3) {
-      signed_curvature = 2.0 * (ax * cy - ay * cx) / (a * b * c);
-      const double curvature = std::abs(signed_curvature);
-      if (curvature > 1e-4) {
-        target_velocity = std::sqrt(lateral_accel / curvature);
-      }
-    }
-
-    // 这里的 angular.z 是曲率 κ（1/m），不是横摆角速度 ω（rad/s）；左转为正。
-    lane.waypoints[i].twist.twist.angular.z = signed_curvature;
-    lane.waypoints[i].twist.twist.linear.x =
-      std::clamp(target_velocity, min_velocity, max_velocity);
+    const double k = std::abs(twist.angular.z);
+    const double target = k > 1e-4 ? std::sqrt(lateral_accel / k) : max_velocity;
+    const double cap = std::clamp(target, min_velocity, max_velocity);
+    twist.linear.x = preserve_stop ? std::min(twist.linear.x, cap) : cap;
   }
 }
 

@@ -66,6 +66,15 @@ MissionManager::MissionManager(const rclcpp::NodeOptions & options)
     std::bind(
       &MissionManager::onGlobalCenterlineReady, this, std::placeholders::_1));
 
+  global_path_ready_sub_ = create_subscription<std_msgs::msg::Bool>(
+    "/planning/global_path_ready", latched_qos,
+    [this](const std_msgs::msg::Bool::SharedPtr msg) {
+      // 只接受本次闭图后由规划节点确认的比赛路径，忽略上一次任务的锁存值。
+      global_path_ready_ = msg->data &&
+        (current_state_ == State::MAPPING_DONE || current_state_ == State::RACE);
+      advanceRaceWhenReady();
+    });
+
   localization_status_sub_ = create_subscription<std_msgs::msg::Bool>(
     "/system/localization_ready", 10,
     [this](const std_msgs::msg::Bool::SharedPtr msg) {
@@ -175,7 +184,7 @@ MissionManager::RaceGates MissionManager::raceGates() const
 {
   RaceGates gates{};
   gates.first_lap_complete = lap_count_ >= 1;
-  gates.passed = map_closed_ && map_quality_ok_ && global_centerline_ready_ &&
+  gates.passed = map_closed_ && map_quality_ok_ && global_centerline_ready_ && global_path_ready_ &&
     localizationReady() && gates.first_lap_complete && gnssReady();
   return gates;
 }
@@ -206,6 +215,7 @@ std::string MissionManager::waitingReasons() const
     require(map_closed_, "map_closed");
     require(map_quality_ok_, "map_quality");
     require(global_centerline_ready_, "centerline");
+    require(global_path_ready_, "global_path");
     require(localizationReady(), "localization");
     require(gates.first_lap_complete, "lap");
   } else if (current_state_ == State::EMERGENCY) {
@@ -271,7 +281,7 @@ void MissionManager::advanceRaceWhenReady()
     RCLCPP_INFO(
       get_logger(),
       "Race gates passed: map_closed=true map_quality=true "
-      "localization=true global_centerline=true first_lap=true.");
+      "localization=true global_centerline=true global_path=true first_lap=true.");
     transitionTo(State::RACE);
   }
 }
@@ -322,6 +332,7 @@ void MissionManager::publishState()
     " map_closed=" + std::to_string(map_closed_) +
     " map_quality=" + std::to_string(map_quality_ok_) +
     " centerline_ready=" + std::to_string(global_centerline_ready_) +
+    " global_path_ready=" + std::to_string(global_path_ready_) +
     " manual_record=" + std::to_string(manual_record_mode_) +
     " brake_bench=" + std::to_string(brake_bench_mode_) +
     " sensor_checks_exempt=" + std::to_string(brake_bench_mode_) +
@@ -350,6 +361,7 @@ void MissionManager::onGlobalCenterlineReady(
   const std_msgs::msg::Bool::SharedPtr msg)
 {
   global_centerline_ready_ = msg->data;
+  if (!global_centerline_ready_) global_path_ready_ = false;
   advanceRaceWhenReady();
 }
 

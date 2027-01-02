@@ -55,8 +55,9 @@ void testFallback() {
     result.steering.push_back(i == 1 ? 0.01 : 0.30);
   }
   x[0] = 0;
+  std::string rejection;
   const auto sample = [&](int ms) {
-    return f.historicalSteer(t + ms * 1ms, x, ref, cfg, 0, 0.02);
+    return f.historicalSteer(t + ms * 1ms, x, ref, cfg, 0, 0.02, rejection);
   };
   check(!sample(80), "no history");
   f.remember(t, x, ref, result);
@@ -68,13 +69,14 @@ void testFallback() {
   check(!sample(120), "position divergence");
   x[1] = 0;
   x[2] = 0.16;
-  check(!sample(120), "yaw divergence");
+  check(!sample(120) && rejection.find("prediction.yaw_rad=") == 0, "yaw divergence");
   x[2] = 0;
   x[4] = 8;
   check(!sample(120), "speed divergence");
   x[4] = 5;
   ref.states[1][1] = 1;
-  check(!sample(120), "changed reference");
+  check(!sample(120) && rejection.find("reference_next.position_m=") == 0 &&
+        rejection.find("age_ms=") != std::string::npos, "changed reference");
   ref.states[1][1] = 0;
   x[0] = 1.21;
   for (auto &state : ref.states) state[0] += 0.81;
@@ -119,6 +121,15 @@ int main() {
   result = mpc.solve(x, ref, MpcInput::Zero(), 0.02);
   std::cout << "lateral: " << result.status << " " << result.input.transpose() << "\n";
   check(result.success && result.input[0] < 0, "correct positive lateral offset");
+  auto limited = cfg;
+  limited.max_iterations = 1;
+  auto failure = MPC(limited).solve(x, ref, MpcInput::Zero(), 0.02);
+  check(!failure.success && failure.status.find("reason=iteration_limit") != std::string::npos &&
+        failure.status.find("iterations=1/1") != std::string::npos, "QP iteration limit");
+  limited.max_solve_time = 1e-9;
+  failure = MPC(limited).solve(x, ref, MpcInput::Zero(), 0.02);
+  check(!failure.success && failure.status.find("reason=time_limit") != std::string::npos &&
+        failure.status.find("dual_residual=") != std::string::npos, "QP time limit");
   std::vector<MpcPathPoint> circle;
   for (int i = 0; i <= 120; ++i) {
     double theta = i * 0.01;

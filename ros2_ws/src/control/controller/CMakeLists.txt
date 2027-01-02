@@ -3,6 +3,11 @@ project(controller)
 
 set(CMAKE_CXX_STANDARD 17)
 
+# 默认构建也要满足 MPC 的实时预算，保留显式指定的 Debug 等配置。
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)

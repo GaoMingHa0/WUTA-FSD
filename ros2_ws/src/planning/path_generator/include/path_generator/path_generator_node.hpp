@@ -54,15 +54,18 @@ private:
     bool skip_first = false) const;
   autoware_msgs::msg::Lane generateAccelerationPath() const;
   autoware_msgs::msg::Lane generateEbsTestPath() const;
-  autoware_msgs::msg::Lane resampleTrackdriveLane(const autoware_msgs::msg::Lane & lane) const;
-  void smoothTrackdriveLane(autoware_msgs::msg::Lane & lane) const;
+  autoware_msgs::msg::Lane buildTrackdriveGeometry(
+    const autoware_msgs::msg::Lane & source, bool & shortened) const;
   void assignCurvature(autoware_msgs::msg::Lane & lane) const;
+  autoware_msgs::msg::Lane optimizeTrackdriveRing(
+    const autoware_msgs::msg::Lane & source) const;
+  void clearGlobalPath();
   bool updateGlobalTrackdriveProgress();
   double distanceToCachedHorizonEnd() const;
   autoware_msgs::msg::Lane sliceGlobalTrackdriveHorizon();
-  void applyTrackdriveSpeedProfile(autoware_msgs::msg::Lane & lane) const;
-  void publishTrackdriveLane(
-    const autoware_msgs::msg::Lane & source, bool short_source);
+  void applyTrackdriveSpeedProfile(
+    autoware_msgs::msg::Lane & lane, bool preserve_stop = false, bool from_ring = false) const;
+  bool publishTrackdriveLane(autoware_msgs::msg::Lane lane, bool short_source);
   void publishGlobalTrackdriveHorizon();
   bool trackdriveLaneHasForwardTarget(const autoware_msgs::msg::Lane & lane) const;
   bool trackdriveStateActive() const;
@@ -96,18 +99,19 @@ private:
   autoware_msgs::msg::Lane ebs_path_;
   bool ebs_path_ready_{false};
   wuta_tools::Freshness local_line_time_;
+  autoware_msgs::msg::Lane frozen_centerline_;
   autoware_msgs::msg::Lane global_trackdrive_lane_;
   autoware_msgs::msg::Lane local_trackdrive_lane_;
   autoware_msgs::msg::Lane trackdrive_finish_path_;
   uint32_t trackdrive_finish_laps_{0};
   geometry_msgs::msg::PoseStamped finish_origin_;
   bool global_centerline_ready_{false};
-  bool global_trackdrive_lane_ready_{false};
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr global_path_ready_pub_;
   bool global_progress_ready_{false};
   std::size_t global_progress_index_{0};
   autoware_msgs::msg::Lane cached_global_horizon_;
   bool cached_global_horizon_ready_{false};
-  std::size_t cached_global_horizon_end_index_{0};
+  std::size_t cached_global_horizon_start_index_{0};
   uint32_t lap_count_{0};
   double path_confidence_{0.0};
   bool localization_ready_{false};
@@ -135,6 +139,9 @@ private:
   bool trackdrive_launch_pose_ready_{false};           // 起步距离累计的上一帧有效
   geometry_msgs::msg::Point trackdrive_launch_last_point_;
   double trackdrive_resample_spacing_{1.0};            // m
+  double trackdrive_smoothing_sigma_{0.6};             // m
+  double trackdrive_max_shift_{0.8};                   // m
+  double trackdrive_max_curvature_;                    // 1/m
   double trackdrive_min_forward_target_{0.5};          // m
   double trackdrive_full_speed_forward_distance_{15.0}; // m
   double trackdrive_degraded_velocity_{3.0};           // m/s

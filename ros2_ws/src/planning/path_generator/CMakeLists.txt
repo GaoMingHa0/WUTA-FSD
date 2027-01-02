@@ -11,8 +11,10 @@ find_package(visualization_msgs REQUIRED)
 find_package(wuta_msgs REQUIRED)
 find_package(wuta_tools REQUIRED)
 find_package(autoware_msgs REQUIRED)
+find_package(Eigen3 REQUIRED)
 
 add_executable(path_generator_node src/path_generator_node.cpp)
+target_link_libraries(path_generator_node Eigen3::Eigen)
 
 target_include_directories(path_generator_node PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -789,10 +789,12 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
     if (valid) {
       mpc_applied_[0] = result.input[0];
     } else if (phase == Phase::Braking) {
+      std::string rejection;
       const auto angle = fallback_.historicalSteer(decision_time, measured, reference,
-          mpc_config_, mpc_applied_[0], mpc_control_dt_);
+          mpc_config_, mpc_applied_[0], mpc_control_dt_, rejection);
       if (!angle) {
-        latchEmergency("MPC fallback: unsafe steering history");
+        const auto fault = "MPC fallback: unsafe steering history: " + rejection + "; " + result.status;
+        latchEmergency(fault.c_str());
         return;
       }
       mpc_applied_[0] = *angle;
