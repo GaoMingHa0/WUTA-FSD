@@ -19,6 +19,7 @@
 #include "controller/twist_filter.hpp"
 #include "controller/speed_pid.hpp"
 #include "controller/MPC.hpp"
+#include "controller/mpc_fallback.hpp"
 
 namespace controller
 {
@@ -119,7 +120,8 @@ private:
   bool mpc_velocity_in_map_{false};
   double mpc_progress_{0.0};
   wuta_tools::Freshness path_time_, pose_time_, velocity_time_, mission_time_;
-  wuta_tools::Freshness driving_started_, solve_failure_;
+  wuta_tools::Freshness driving_started_;
+  MpcFallback fallback_;
   bool mission_valid_{false};
   rclcpp::Time last_check_{0, 0, RCL_ROS_TIME};
 

@@ -56,6 +56,7 @@ struct MpcResult {
   std::string status;
   MpcInput input{MpcInput::Zero()};
   std::vector<MpcState> prediction;
+  std::vector<double> steering;  // 第 k 个预测区间的转角，不缓存纵向请求
 };
 class MPC {
 public:

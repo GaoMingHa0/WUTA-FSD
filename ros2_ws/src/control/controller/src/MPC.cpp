@@ -389,9 +389,12 @@ MpcResult MPC::solve(const MpcState &measured, const MpcReference &ref, const Mp
                                  std::min(upper[j], upper[2 + j]));
   result.success = true;
   result.status = "solved";
-  for (int k = 0; k < n; ++k)
+  result.steering.reserve(n);
+  for (int k = 0; k < n; ++k) {
+    result.steering.push_back(k == 0 ? result.input[0] : U[2 * k]);
     result.prediction.push_back(
         output(predictions[k] * U + offsets[k], U.segment<2>(2 * k), disturbance));
+  }
   return result;
 }
 } // namespace controller

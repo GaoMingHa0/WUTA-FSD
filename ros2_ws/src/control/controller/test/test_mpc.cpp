@@ -1,4 +1,5 @@
 #include "controller/MPC.hpp"
+#include "controller/mpc_fallback.hpp"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -7,7 +8,83 @@ void check(bool value, const char *message) {
   if (!value)
     throw std::runtime_error(message);
 }
+void testFallback() {
+  using namespace std::chrono_literals;
+  using Phase = MpcFallback::Phase;
+  const MpcFallback::Time t{};
+  MpcFallback f;
+  f.opening(-0.4, 0.02);
+  f.observe(false, t, 5);
+  check(f.phase() == Phase::Hold && f.opening(1, 0.02) == -0.4, "retain brake on failure");
+  f.observe(true, t + 20ms, 5);
+  f.observe(false, t + 59ms, 5);
+  check(f.phase() == Phase::Hold, "short hold");
+  f.observe(false, t + 60ms, 5);
+  check(f.phase() == Phase::Braking, "brake after 60 ms");
+  check(std::abs(f.targetSpeed(t + 100ms, 0.02) - 4.88) < 1e-9, "decreasing speed target");
+  check(std::abs(f.opening(-1, 0.02) + 0.46) < 1e-9, "brake slew");
+  f.observe(true, t + 160ms, 5);
+  f.observe(true, t + 180ms, 5);
+  check(!f.expired(t + 199ms) && f.expired(t + 200ms), "partial recovery cannot reset deadline");
+  f.reset();
+  f.opening(0.8, 0.02);
+  f.observe(false, t, 5);
+  check(f.opening(0.8, 0.02) == 0, "immediate drive inhibit");
+  for (int i = 1; i <= 3; ++i) {
+    f.observe(true, t + i * 20ms, 5);
+    check((f.phase() == Phase::Normal) == (i == 3), "three successes to recover");
+  }
+  check(f.opening(0.8, 0.02) == 0.06 && !f.expired(t + 300ms), "smooth recovery");
+  f.reset();
+  for (int i = 0; i < 9; ++i) f.observe(i % 2 != 0, t + i * 5ms, 5);
+  check(f.phase() == Phase::Braking && f.opening(1, 0.02) == 0, "frequent failure");
+  for (int i = 9; i < 12; ++i) f.observe(true, t + i * 5ms, 5);
+  check(f.phase() == Phase::Normal, "window clears old failures");
+
+  MpcConfig cfg;
+  MpcReference ref;
+  MpcResult result;
+  MpcState x = MpcState::Zero();
+  x[4] = 5;
+  ref.states.push_back(x);
+  for (int i = 1; i <= 5; ++i) {
+    x[0] = i * 0.5;
+    ref.inputs.push_back(MpcInput::Zero());
+    ref.states.push_back(x);
+    result.prediction.push_back(x);
+    result.steering.push_back(i == 1 ? 0.01 : 0.30);
+  }
+  x[0] = 0;
+  const auto sample = [&](int ms) {
+    return f.historicalSteer(t + ms * 1ms, x, ref, cfg, 0, 0.02);
+  };
+  check(!sample(80), "no history");
+  f.remember(t, x, ref, result);
+  x[0] = 0.4;
+  for (auto &state : ref.states) state[0] += 0.4;
+  check(sample(80) == 0.01, "first prediction interval");
+  check(sample(120) == cfg.max_steer_rate * 0.02, "second interval and slew limit");
+  x[1] = 0.6;
+  check(!sample(120), "position divergence");
+  x[1] = 0;
+  x[2] = 0.16;
+  check(!sample(120), "yaw divergence");
+  x[2] = 0;
+  x[4] = 8;
+  check(!sample(120), "speed divergence");
+  x[4] = 5;
+  ref.states[1][1] = 1;
+  check(!sample(120), "changed reference");
+  ref.states[1][1] = 0;
+  x[0] = 1.21;
+  for (auto &state : ref.states) state[0] += 0.81;
+  check(sample(240) && !sample(241), "stale history");
+  ref.inputs.clear();
+  check(!sample(240), "missing reference");
+}
+
 int main() {
+  testFallback();
   MpcConfig cfg;
   cfg.max_solve_time = 1;
   cfg.max_iterations = 12000;
@@ -32,6 +109,8 @@ int main() {
   auto result = mpc.solve(x, ref, MpcInput::Zero(), 0.02);
   std::cout << "launch: " << result.status << " " << result.input.transpose() << "\n";
   check(result.success && result.input[1] > 0, "launch QP");
+  check(result.steering.size() == ref.inputs.size() && result.steering.front() == result.input[0],
+        "steering history matches executed first input");
   check(std::abs(result.input[0]) <= cfg.max_steer_rate * 0.02 + 1e-9, "first steering slew");
   check(std::abs(result.input[1]) <= cfg.max_jerk * 0.02 + 1e-9, "first acceleration slew");
   x << 0, 0.5, 0, 0, 2;

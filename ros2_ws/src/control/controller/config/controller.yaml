@@ -18,6 +18,15 @@ controller_node:
     mpc:
       rear_length: 0.807                   # m，质心到后轴距离，不是轴距
       velocity_in_map_frame: false         # true: 将速度由 map 旋转到车体系
+      fallback:
+        hold_sec: 0.06                     # 首次失败起短时保持；近 10 拍失败至少 5 拍则提前降级
+        timeout_sec: 0.20                  # 首次失败起算，连续 3 拍成功且窗口健康才恢复
+        decel: 2.0                         # m/s²，降级速度目标下降率，不是实测减速度
+        opening_rate: 3.0                  # 开度/s，降级制动和恢复过渡，禁正驱动及急停除外
+        max_age_sec: 0.24                  # s，从历史解对应的控制周期起点算起
+        max_position_error: 0.5            # m，预测位置及参考变化门限
+        max_yaw_error: 0.15                # rad，预测航向及参考变化门限
+        max_velocity_error: 2.0            # m/s，车体速度矢量偏差门限
       prediction:
         horizon: 10                       # 控制区间数，状态节点数为 horizon+1
         min_horizon: 5                     # 局部路径不足时，至少保留该数量的有效预测区间

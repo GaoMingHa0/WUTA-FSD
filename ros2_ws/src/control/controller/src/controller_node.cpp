@@ -54,6 +54,23 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
   mpc_keys.insert("mpc.actuation.speed_error_limit");
   mpc_keys.insert("mpc.reference.path_timeout");
   mpc_keys.insert("mpc.velocity_in_map_frame");
+  auto & limits = fallback_.limits;
+  const auto fallback_limit = [&](const std::string & name, double & value) {
+    const auto key = "mpc.fallback." + name;
+    mpc_keys.insert(key);
+    value = declare_parameter(key, value);
+    if (!std::isfinite(value) || value <= 0) throw std::invalid_argument(key);
+  };
+  fallback_limit("hold_sec", limits.hold_sec);
+  fallback_limit("timeout_sec", limits.timeout_sec);
+  fallback_limit("decel", limits.decel);
+  fallback_limit("opening_rate", limits.opening_rate);
+  fallback_limit("max_age_sec", limits.max_age_sec);
+  fallback_limit("max_position_error", limits.position);
+  fallback_limit("max_yaw_error", limits.yaw);
+  fallback_limit("max_velocity_error", limits.velocity);
+  if (limits.hold_sec >= limits.timeout_sec)
+    throw std::invalid_argument("mpc.fallback.hold_sec must be below timeout_sec");
   mpc_control_dt_ = 1.0 / rate_hz;
   if (!std::isfinite(mpc_speed_error_limit_) || mpc_speed_error_limit_<=0 ||
       !std::isfinite(mpc_path_timeout_) || mpc_path_timeout_<=0 ||
@@ -361,6 +378,7 @@ void ControllerNode::resetSpeedPid()
 void ControllerNode::resetControlPipeline()
 {
   twist_filter_->reset();
+  fallback_.invalidateHistory();
   mpc_applied_.setZero();
   mpc_speed_request_ = 0;
   mpc_speed_request_ready_ = false;
@@ -553,9 +571,8 @@ void ControllerNode::onMissionState(const MissionState::SharedPtr msg)
     if (!pose_time_.fresh(t)) {pose_time_.reset(); pose_ready_ = false;}
     if (!velocity_time_.fresh(t)) {velocity_time_.reset(); speed_feedback_available_ = false;}
     if (!path_time_.fresh(t, mpc_path_timeout_)) {path_time_.reset(); waypoints_ready_ = false;}
-  } else if (!driving) {
-    solve_failure_.reset();
   }
+  if (!driving || mission_mode_ != prev_mission) fallback_.reset();
   enabled_ = driving;
   if (driving && mission_mode_ == MissionState::MISSION_TRACKDRIVE && mission_complete_) {
     // 任务机可能先收到完成反馈、后收到正式圈数。
@@ -648,7 +665,7 @@ bool ControllerNode::checkDeadlines(const rclcpp::Time & t)
   else if (expired(pose_time_)) latchEmergency("pose timeout");
   else if (expired(velocity_time_)) latchEmergency("velocity timeout");
   else if (expired(path_time_, mpc_path_timeout_)) latchEmergency("path timeout");
-  else if (solve_failure_.seen() && !solve_failure_.alive()) latchEmergency("MPC timeout");
+  else if (fallback_.expired(MpcFallback::Clock::now())) latchEmergency("MPC timeout");
   return !emergency_;
 }
 
@@ -710,7 +727,7 @@ bool ControllerNode::handleTrackdriveStop(const std::vector<MpcPathPoint> & path
   }
   // 提前停稳须由连续速度样本确认，等待期间不再给油。
   if (!stopped_since_ns_) stopped_since_ns_ = std::max(velocity_stamp_ns_, now().nanoseconds());
-  solve_failure_.reset();
+  fallback_.reset();
   if (at_stop || velocity_stamp_ns_ - stopped_since_ns_ >= 500000000LL) {
     publishMissionComplete();
   } else {
@@ -721,6 +738,7 @@ bool ControllerNode::handleTrackdriveStop(const std::vector<MpcPathPoint> & path
 }
 
 void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
+  const auto cycle_start = MpcFallback::Clock::now();
   const auto &mission = configFor(mission_mode_);
   std::vector<MpcPathPoint> path;
   path.reserve(waypoints_.size());
@@ -748,25 +766,58 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
   }
   auto result = mpc_->solve(measured, reference, mpc_applied_, mpc_control_dt_);
   if (!checkDeadlines(now()) || !mission_valid_) return;
-  if (!result.success || !result.input.allFinite()) {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "MPC stopped: %s",
-                         result.status.c_str());
-    if (!solve_failure_.seen()) solve_failure_.touch();
-    mpc_applied_[0] = std::clamp(mpc_applied_[0], -mpc_config_.max_steer, mpc_config_.max_steer);
-    mpc_applied_[1] = 0;
-    mpc_speed_request_ready_ = false;
+  using Phase = MpcFallback::Phase;
+  const auto decision_time = MpcFallback::Clock::now();
+  const bool valid = result.success && result.input.allFinite();
+  const auto previous = fallback_.phase();
+  fallback_.observe(valid, decision_time, vehicle_state_.velocity);
+  const auto phase = fallback_.phase();
+  if (valid) fallback_.remember(cycle_start, measured, reference, result);
+  if (phase != previous) {
     resetSpeedPid();
+    if (phase == Phase::Normal) {
+      pid_last_time_ = now() - rclcpp::Duration::from_seconds(mpc_control_dt_);
+      RCLCPP_INFO(get_logger(), "MPC recovered");
+    } else {
+      RCLCPP_WARN(get_logger(), "MPC %s: %s", phase == Phase::Hold ? "hold" : "braking",
+                  result.status.c_str());
+    }
+  }
+  if (phase != Phase::Normal) {
+    double target = vehicle_state_.velocity;
+    double effort = 0.0;
+    if (valid) {
+      mpc_applied_[0] = result.input[0];
+    } else if (phase == Phase::Braking) {
+      const auto angle = fallback_.historicalSteer(decision_time, measured, reference,
+          mpc_config_, mpc_applied_[0], mpc_control_dt_);
+      if (!angle) {
+        latchEmergency("MPC fallback: unsafe steering history");
+        return;
+      }
+      mpc_applied_[0] = *angle;
+    }
+    if (phase == Phase::Braking) {
+      target = fallback_.targetSpeed(decision_time, mpc_control_dt_);
+      // 从零速度误差启动降级 PID，避免首拍只初始化而不制动。
+      if (previous != Phase::Braking)
+        pid_last_time_ = now() - rclcpp::Duration::from_seconds(mpc_control_dt_);
+      effort = computeThrottleBrake(target);
+    }
+    mpc_applied_[1] = phase == Phase::Braking ?
+      std::max(mpc_config_.min_accel, -fallback_.limits.decel) : 0.0;
+    mpc_speed_request_ready_ = false;
     autoware_msgs::msg::Command cmd;
     cmd.header.stamp = loop_time;
     cmd.header.frame_id = "base_link";
+    cmd.speed = target;
     cmd.angle = mpc_applied_[0] * 180.0 / M_PI;
-    cmd.throttle_brake = 0.0;
+    cmd.throttle_brake = fallback_.opening(effort, mpc_control_dt_);
     cmd_pub_->publish(cmd);
     publishPredictionDeleteAll();
     if (mpc_reference_->finalPath().empty()) publishPathDeleteAll();
     return;
   }
-  solve_failure_.reset();
   // Integrate the acceleration request across control ticks. Re-anchoring it to
   // measured speed every tick would leave only a tiny PID error and no acceleration.
   if (!mpc_speed_request_ready_) {
@@ -788,7 +839,7 @@ void ControllerNode::runMpc(const rclcpp::Time &loop_time) {
   cmd.header.frame_id = "base_link";
   cmd.speed = speed_target;
   cmd.angle = result.input[0] * 180.0 / M_PI;
-  cmd.throttle_brake = effort;
+  cmd.throttle_brake = fallback_.opening(effort, mpc_control_dt_);
   mpc_applied_ = result.input; // applied steering and requested acceleration, not pedal opening
   cmd_pub_->publish(cmd);
   RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
@@ -942,6 +993,7 @@ void ControllerNode::finishInspection()
 void ControllerNode::publishMissionComplete()
 {
   mission_complete_ = true;
+  fallback_.reset();
   resetControlPipeline();
 
   publishZeroCommand();
